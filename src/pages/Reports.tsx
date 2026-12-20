@@ -31,7 +31,7 @@ import {
   CreditCard,
   Banknote
 } from 'lucide-react';
-import { collection, onSnapshot, query, where, Timestamp, orderBy, getCountFromServer } from 'firebase/firestore';
+import { collection, onSnapshot, getDocs, query, where, Timestamp, orderBy, getCountFromServer, limit } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/contexts/AuthContext';
 import { useLocations } from '@/contexts/LocationContext';
@@ -42,7 +42,14 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { toast } from 'sonner';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-utils';
-import { DateRangeQueryGuardrail } from '@/components/DateRangeQueryGuardrail';
+import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
+import {
+  buildReportCacheKey,
+  getCachedReport,
+  getLastCachedReport,
+  setCachedReport,
+  clearReportCache,
+} from '@/lib/reportCache';
 import { SearchableMultiSelect, SearchableMultiOption } from '@/components/SearchableMultiSelect';
 import { 
   Select, 
@@ -547,6 +554,11 @@ export const Reports: React.FC = () => {
     ? (locations.find(l => l.id === effectiveLocationId)?.name || 'Current Location')
     : undefined;
 
+  const [reportCacheInfo, setReportCacheInfo] = useState<GuardrailCacheInfo | null>(null);
+  const [reportCacheInit, setReportCacheInit] = useState<boolean>(false);
+  const [isLoadingReport, setIsLoadingReport] = useState<boolean>(false);
+  const reportsLocKey = effectiveLocationId || 'all';
+
   const calculateReportDocs = async (startStr: string, endStr: string): Promise<number> => {
     try {
       const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00`));
@@ -569,7 +581,7 @@ export const Reports: React.FC = () => {
           }
         }
 
-        // 2. Single-field date range query (Firestore built-in single field index, never requires composite index)
+        // 2. Single-field date range query
         try {
           const dateQ = query(
             collection(db, colName),
@@ -584,15 +596,39 @@ export const Reports: React.FC = () => {
         }
       };
 
-      // Calculate matching documents tailored to the current report view
+      const safeExpenseCount = async (): Promise<number> => {
+        try {
+          const constraints: any[] = [
+            where('type', '==', 'expense'),
+            where('timestamp', '>=', startTs),
+            where('timestamp', '<=', endTs),
+          ];
+          if (effectiveLocationId) {
+            constraints.unshift(where('locationId', '==', effectiveLocationId));
+          }
+          const snap = await getCountFromServer(query(collection(db, 'financialTransactions'), ...constraints));
+          return snap.data().count || 0;
+        } catch {
+          const fallback = await getCountFromServer(
+            query(
+              collection(db, 'financialTransactions'),
+              where('timestamp', '>=', startTs),
+              where('timestamp', '<=', endTs)
+            )
+          ).catch(() => null);
+          return fallback?.data().count || 0;
+        }
+      };
+
+      // Calculate matching documents tailored strictly to the current report view
       if (reportType === 'expense-liquidity') {
-        return await safeCount('financialTransactions', 'timestamp');
+        return await safeExpenseCount();
       } else if (reportType === 'stock-adjustments') {
         return await safeCount('stockAdjustments', 'timestamp');
       } else if (reportType === 'profit') {
         const [salesCount, expCount] = await Promise.all([
           safeCount('sales', 'timestamp'),
-          safeCount('financialTransactions', 'timestamp')
+          safeExpenseCount()
         ]);
         return salesCount + expCount;
       } else if (reportType === 'product-movement') {
@@ -730,123 +766,258 @@ export const Reports: React.FC = () => {
     };
   }, []);
 
-  // 2. Date & location range dependent listeners (strictly on-demand when guardrail query is applied)
-  useEffect(() => {
-    if (!isAdmin || !isGuardrailApplied) {
-      setSales([]);
-      setAdjustments([]);
-      setPurchaseOrders([]);
-      setReturnTransactions([]);
+  interface ReportsCachePayload {
+    sales: Sale[];
+    adjustments: StockAdjustment[];
+    purchaseOrders: PurchaseOrder[];
+    returnTransactions: ReturnTransaction[];
+    expenseTransactions: Transaction[];
+  }
+
+  const getReportMillis = (ts: any): number => {
+    if (!ts) return 0;
+    if (typeof ts.toMillis === 'function') return ts.toMillis();
+    if (typeof ts.toDate === 'function') return ts.toDate().getTime();
+    if (ts.seconds !== undefined && ts.seconds !== null) return ts.seconds * 1000;
+    const d = new Date(ts);
+    return isNaN(d.getTime()) ? 0 : d.getTime();
+  };
+
+  // One-time query fetching ONLY collections required by targetReportType
+  const fetchReportFromCloud = async (sDate: string, eDate: string, targetType = reportType) => {
+    if (!isAdmin) return;
+    setIsLoadingReport(true);
+    setLoading(true);
+
+    const startTs = Timestamp.fromDate(new Date(`${sDate}T00:00:00.000`));
+    const endTs = Timestamp.fromDate(new Date(`${eDate}T23:59:59.999`));
+    const startMs = startTs.toMillis();
+    const endMs = endTs.toMillis();
+
+    const needSales = targetType === 'sales' || targetType === 'sales-by-seller' || targetType === 'profit' || targetType === 'product-movement' || !['expense-liquidity', 'stock-adjustments', 'inventory'].includes(targetType);
+    const needAdj = targetType === 'stock-adjustments' || targetType === 'product-movement';
+    const needPO = targetType === 'product-movement';
+    const needRet = targetType === 'product-movement';
+    const needExp = targetType === 'expense-liquidity' || targetType === 'profit';
+
+    let nextSales: Sale[] = [];
+    let nextAdj: StockAdjustment[] = [];
+    let nextPO: PurchaseOrder[] = [];
+    let nextRet: ReturnTransaction[] = [];
+    let nextExp: Transaction[] = [];
+
+    const loadCollection = async (colName: string, dateField: string) => {
+      const snap = await getDocs(
+        query(
+          collection(db, colName),
+          where(dateField, '>=', startTs),
+          where(dateField, '<=', endTs),
+          orderBy(dateField, 'desc')
+        )
+      );
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    };
+
+    const loadExpensesOnly = async () => {
+      try {
+        const constraints: any[] = [
+          where('type', '==', 'expense'),
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs),
+          orderBy('timestamp', 'desc'),
+          limit(2000),
+        ];
+        if (effectiveLocationId) {
+          constraints.unshift(where('locationId', '==', effectiveLocationId));
+        }
+        const snap = await getDocs(query(collection(db, 'financialTransactions'), ...constraints));
+        return snap.docs.map(d => ({ id: d.id, ...d.data() } as Transaction));
+      } catch {
+        const snap = await getDocs(
+          query(
+            collection(db, 'financialTransactions'),
+            where('timestamp', '>=', startTs),
+            where('timestamp', '<=', endTs),
+            orderBy('timestamp', 'desc'),
+            limit(2000)
+          )
+        );
+        return snap.docs
+          .map(d => ({ id: d.id, ...d.data() } as Transaction))
+          .filter(t => t.type === 'expense');
+      }
+    };
+
+    try {
+      await Promise.all([
+        needSales
+          ? loadCollection('sales', 'timestamp').then((rows: any[]) => {
+              let salesList = (rows as Sale[]).filter(s => s.status !== 'voided');
+              if (effectiveLocationId) salesList = salesList.filter(s => s.locationId === effectiveLocationId);
+              nextSales = salesList;
+            })
+          : Promise.resolve(),
+        needAdj
+          ? loadCollection('stockAdjustments', 'timestamp').then((rows: any[]) => {
+              let list = rows as StockAdjustment[];
+              if (effectiveLocationId) list = list.filter(a => a.locationId === effectiveLocationId);
+              nextAdj = list;
+            })
+          : Promise.resolve(),
+        needPO
+          ? loadCollection('purchaseOrders', 'createdAt').then((rows: any[]) => {
+              let list = rows as PurchaseOrder[];
+              if (effectiveLocationId) list = list.filter(po => po.locationId === effectiveLocationId);
+              nextPO = list;
+            })
+          : Promise.resolve(),
+        needRet
+          ? loadCollection('returnTransactions', 'timestamp').then((rows: any[]) => {
+              let list = rows as ReturnTransaction[];
+              if (effectiveLocationId) list = list.filter(r => r.locationId === effectiveLocationId);
+              nextRet = list;
+            })
+          : Promise.resolve(),
+        needExp
+          ? loadExpensesOnly().then((rows) => {
+              nextExp = effectiveLocationId
+                ? rows.filter(e => !e.locationId || e.locationId === effectiveLocationId)
+                : rows;
+            })
+          : Promise.resolve(),
+      ]);
+
+      setSales(nextSales);
+      setAdjustments(nextAdj);
+      setPurchaseOrders(nextPO);
+      setReturnTransactions(nextRet);
+      setExpenseTransactions(nextExp);
+      setCustomStartDate(sDate);
+      setCustomEndDate(eDate);
+      setGuardrailStartDate(sDate);
+      setGuardrailEndDate(eDate);
+      setDateRange('custom');
+      setIsGuardrailApplied(true);
+
+      const cacheKey = buildReportCacheKey('reports', {
+        subKey: targetType,
+        locationId: reportsLocKey,
+        startDate: sDate,
+        endDate: eDate,
+      });
+      const totalCount = nextSales.length + nextAdj.length + nextPO.length + nextRet.length + nextExp.length;
+      const saved = await setCachedReport<ReportsCachePayload>(
+        'reports',
+        cacheKey,
+        {
+          sales: nextSales,
+          adjustments: nextAdj,
+          purchaseOrders: nextPO,
+          returnTransactions: nextRet,
+          expenseTransactions: nextExp,
+        },
+        {
+          subKey: targetType,
+          locationId: reportsLocKey,
+          startDate: sDate,
+          endDate: eDate,
+          recordCount: totalCount,
+        }
+      );
+      setReportCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount });
+    } catch (err) {
+      console.warn('Reports: Error fetching scoped report data:', err);
+    } finally {
+      setIsLoadingReport(false);
       setLoading(false);
-      return;
     }
+  };
 
-    const startTs = Timestamp.fromDate(start);
-    const endTs = Timestamp.fromDate(end);
+  // Restore last cached report snapshot on mount (0 Firestore reads on refresh)
+  useEffect(() => {
+    if (!isAdmin || reportCacheInit) return;
+    let active = true;
 
-    const q = query(
-      collection(db, 'sales'),
-      where('timestamp', '>=', startTs),
-      where('timestamp', '<=', endTs),
-      orderBy('timestamp', 'desc')
-    );
+    (async () => {
+      const lastCached = await getLastCachedReport<ReportsCachePayload>('reports');
+      if (!active) return;
 
-    const unsubscribeSales = onSnapshot(q, (snapshot) => {
-      let salesList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale));
-      
-      // Filter out voided sales
-      salesList = salesList.filter(s => s.status !== 'voided');
-
-      // Filter by location
-      if (effectiveLocationId) {
-        salesList = salesList.filter(s => s.locationId === effectiveLocationId);
+      if (lastCached && lastCached.locationId === reportsLocKey) {
+        if (lastCached.subKey) {
+          setReportType(lastCached.subKey as any);
+        }
+        setSales(lastCached.payload?.sales || []);
+        setAdjustments(lastCached.payload?.adjustments || []);
+        setPurchaseOrders(lastCached.payload?.purchaseOrders || []);
+        setReturnTransactions(lastCached.payload?.returnTransactions || []);
+        setExpenseTransactions(lastCached.payload?.expenseTransactions || []);
+        setCustomStartDate(lastCached.startDate);
+        setCustomEndDate(lastCached.endDate);
+        setGuardrailStartDate(lastCached.startDate);
+        setGuardrailEndDate(lastCached.endDate);
+        setDateRange('custom');
+        setIsGuardrailApplied(true);
+        setReportCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount });
       }
-      
-      setSales(salesList);
       setLoading(false);
-    }, (error) => {
-      console.warn("Reports: Error listening to sales:", error);
-      setLoading(false);
-    });
-
-    const adjQ = query(
-      collection(db, 'stockAdjustments'),
-      where('timestamp', '>=', startTs),
-      where('timestamp', '<=', endTs),
-      orderBy('timestamp', 'desc')
-    );
-
-    const unsubscribeAdjustments = onSnapshot(adjQ, (snapshot) => {
-      let adjList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as StockAdjustment));
-      if (effectiveLocationId) {
-        adjList = adjList.filter(a => a.locationId === effectiveLocationId);
-      }
-      setAdjustments(adjList);
-    }, (error) => {
-      console.warn("Reports: Error listening to adjustments:", error);
-    });
-
-    const poQ = query(
-      collection(db, 'purchaseOrders'),
-      where('createdAt', '>=', startTs),
-      where('createdAt', '<=', endTs),
-      orderBy('createdAt', 'desc')
-    );
-
-    const unsubscribePOs = onSnapshot(poQ, (snapshot) => {
-      let poList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as PurchaseOrder));
-      if (effectiveLocationId) {
-        poList = poList.filter(po => po.locationId === effectiveLocationId);
-      }
-      setPurchaseOrders(poList);
-    }, (error) => {
-      console.warn("Reports: Error listening to purchase orders:", error);
-    });
-
-    const retQ = query(
-      collection(db, 'returnTransactions'),
-      where('timestamp', '>=', startTs),
-      where('timestamp', '<=', endTs),
-      orderBy('timestamp', 'desc')
-    );
-
-    const unsubscribeReturns = onSnapshot(retQ, (snapshot) => {
-      let retList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as ReturnTransaction));
-      if (effectiveLocationId) {
-        retList = retList.filter(r => r.locationId === effectiveLocationId);
-      }
-      setReturnTransactions(retList);
-    }, (error) => {
-      console.warn("Reports: Error listening to return transactions:", error);
-    });
-
-    const expQ = query(
-      collection(db, 'financialTransactions'),
-      where('timestamp', '>=', startTs),
-      where('timestamp', '<=', endTs),
-      orderBy('timestamp', 'desc')
-    );
-
-    const unsubscribeExpenses = onSnapshot(expQ, (snapshot) => {
-      let expList = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() } as Transaction))
-        .filter(t => t.type === 'expense');
-      if (effectiveLocationId) {
-        expList = expList.filter(e => !e.locationId || e.locationId === effectiveLocationId);
-      }
-      setExpenseTransactions(expList);
-    }, (error) => {
-      console.warn("Reports: Error listening to financial expenses:", error);
-    });
+      setReportCacheInit(true);
+    })();
 
     return () => {
-      unsubscribeSales();
-      unsubscribeAdjustments();
-      unsubscribePOs();
-      unsubscribeReturns();
-      unsubscribeExpenses();
+      active = false;
     };
-  }, [isGuardrailApplied, start.getTime(), end.getTime(), effectiveLocationId, profile?.id, isAdmin]);
+  }, [isAdmin, reportsLocKey, reportCacheInit]);
+
+  const handleCheckReportCache = async (sDate: string, eDate: string, targetType = reportType): Promise<boolean> => {
+    const cacheKey = buildReportCacheKey('reports', {
+      subKey: targetType,
+      locationId: reportsLocKey,
+      startDate: sDate,
+      endDate: eDate,
+    });
+    const cached = await getCachedReport<ReportsCachePayload>(cacheKey);
+    if (!cached) return false;
+    setSales(cached.payload?.sales || []);
+    setAdjustments(cached.payload?.adjustments || []);
+    setPurchaseOrders(cached.payload?.purchaseOrders || []);
+    setReturnTransactions(cached.payload?.returnTransactions || []);
+    setExpenseTransactions(cached.payload?.expenseTransactions || []);
+    setCustomStartDate(sDate);
+    setCustomEndDate(eDate);
+    setGuardrailStartDate(sDate);
+    setGuardrailEndDate(eDate);
+    setDateRange('custom');
+    setIsGuardrailApplied(true);
+    setReportCacheInfo({ savedAt: cached.savedAt, recordCount: cached.recordCount });
+    return true;
+  };
+
+  // When switching reportType, swap in cached snapshot for that report if present (0 reads) without auto-querying
+  useEffect(() => {
+    if (!reportCacheInit) return;
+    handleCheckReportCache(guardrailStartDate, guardrailEndDate, reportType).then((hit) => {
+      if (!hit && reportType !== 'inventory' && reportCacheInfo) {
+        setSales([]);
+        setAdjustments([]);
+        setPurchaseOrders([]);
+        setReturnTransactions([]);
+        setExpenseTransactions([]);
+        setIsGuardrailApplied(false);
+        setReportCacheInfo(null);
+      }
+    });
+  }, [reportType]);
+
+  const handleClearReportCache = async () => {
+    await clearReportCache('reports');
+    setReportCacheInfo(null);
+    setSales([]);
+    setAdjustments([]);
+    setPurchaseOrders([]);
+    setReturnTransactions([]);
+    setExpenseTransactions([]);
+    setIsGuardrailApplied(false);
+  };
 
   const handleGeneratePDF = () => {
     if (!isGuardrailApplied) {
@@ -2564,24 +2735,21 @@ export const Reports: React.FC = () => {
       <DateRangeQueryGuardrail
         title="REPORTS DATE RANGE QUERY GUARDRAIL"
         badgeLabel="Firestore Cost Protection"
-        description="Filter reports by date range. Before running the query, the system calculates exact matching documents (sales, adjustments, returns, POs) to prevent excessive Firestore read costs."
+        description="Checks browser cache first (0 reads). Fetches only the collections needed for the selected report and keeps them saved across refreshes until you click Refresh or Clear Cache."
         startDate={guardrailStartDate}
         endDate={guardrailEndDate}
         onStartDateChange={setGuardrailStartDate}
         onEndDateChange={setGuardrailEndDate}
         calculateDocCount={calculateReportDocs}
+        onCheckCache={(sDate, eDate) => handleCheckReportCache(sDate, eDate, reportType)}
+        cacheInfo={reportCacheInfo}
+        onRefreshFromCloud={(sDate, eDate) => fetchReportFromCloud(sDate, eDate, reportType)}
+        onClearCache={handleClearReportCache}
         targetEntityLabel="report records"
         locationName={activeLocationName}
         isQueryApplied={isGuardrailApplied}
         activeLoadedRange={isGuardrailApplied ? { start: format(start, 'yyyy-MM-dd'), end: format(end, 'yyyy-MM-dd') } : null}
-        onApplyQuery={(sDate, eDate) => {
-          setCustomStartDate(sDate);
-          setCustomEndDate(eDate);
-          setGuardrailStartDate(sDate);
-          setGuardrailEndDate(eDate);
-          setDateRange('custom');
-          setIsGuardrailApplied(true);
-        }}
+        onApplyQuery={(sDate, eDate) => fetchReportFromCloud(sDate, eDate, reportType)}
         onReset={() => {
           const now = new Date();
           const startStr = format(startOfMonth(now), 'yyyy-MM-dd');
@@ -2592,10 +2760,17 @@ export const Reports: React.FC = () => {
           setCustomEndDate(endStr);
           setDateRange('month');
           setIsGuardrailApplied(false);
+          setReportCacheInfo(null);
+          setSales([]);
+          setAdjustments([]);
+          setPurchaseOrders([]);
+          setReturnTransactions([]);
+          setExpenseTransactions([]);
           try {
             sessionStorage.removeItem(REPORTS_CACHE_KEY);
           } catch (e) {}
         }}
+        disabled={isLoadingReport}
         presets={[
           { label: 'Today', key: 'today' },
           { label: 'Last 7 Days', key: '7days' },

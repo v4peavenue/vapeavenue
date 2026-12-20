@@ -32,7 +32,7 @@ import {
   collection,
   doc,
   Timestamp,
-  onSnapshot,
+  getDocs,
   query,
   where,
   orderBy,
@@ -44,6 +44,15 @@ import { logAction } from '@/lib/audit';
 import { toast } from 'sonner';
 import { FinancialAccount, Transaction } from '@/types';
 import { cn } from '@/lib/utils';
+import {
+  buildReportCacheKey,
+  getCachedReport,
+  getLastCachedReport,
+  setCachedReport,
+  patchCachedReport,
+  clearReportCache,
+} from '@/lib/reportCache';
+import { GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
 
 interface TransfersTabProps {
   accounts: FinancialAccount[];
@@ -102,6 +111,8 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
   const [loading, setLoading] = useState<boolean>(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [hitSafetyCap, setHitSafetyCap] = useState<boolean>(false);
+  const [cacheInfo, setCacheInfo] = useState<GuardrailCacheInfo | null>(null);
+  const [initializedFromCache, setInitializedFromCache] = useState<boolean>(false);
 
   // Client-side filter & pagination state
   const [searchTerm, setSearchTerm] = useState<string>('');
@@ -133,92 +144,153 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
     }
   }, [activeRange]);
 
-  // Tab-scoped Firestore listener (strictly bounded by activeRange, Today by default)
-  useEffect(() => {
-    if (!profile) return;
-
-    let active = true;
-    let unsubFallback: (() => void) | null = null;
-    let unsubPrimary: (() => void) | null = null;
-
+  // One-time scoped fetch for transfers (zero live listener overhead)
+  const fetchTransfersFromCloud = async (startDate: string, endDate: string, saveToCache = true) => {
     setLoading(true);
     setFetchError(null);
 
-    const startTs = Timestamp.fromDate(new Date(`${activeRange.startDate}T00:00:00.000`));
-    const endTs = Timestamp.fromDate(new Date(`${activeRange.endDate}T23:59:59.999`));
-
+    const startTs = Timestamp.fromDate(new Date(`${startDate}T00:00:00.000`));
+    const endTs = Timestamp.fromDate(new Date(`${endDate}T23:59:59.999`));
     const startMs = startTs.toMillis();
     const endMs = endTs.toMillis();
 
-    const startFallbackListener = () => {
-      // Single-field equality query requires no composite index and pulls ONLY transfers
-      const fallbackQuery = query(
-        collection(db, 'financialTransactions'),
-        where('type', '==', 'transfer'),
-        limit(SAFETY_CAP)
-      );
+    try {
+      let list: Transaction[] = [];
+      let capHit = false;
 
-      unsubFallback = onSnapshot(
-        fallbackQuery,
-        (snapshot) => {
-          if (!active) return;
-          setHitSafetyCap(snapshot.docs.length >= SAFETY_CAP);
-          const list = snapshot.docs
-            .map((d) => ({ id: d.id, ...d.data() } as Transaction))
-            .filter((t) => {
-              const ms = getMillis(t.timestamp);
-              return ms >= startMs && ms <= endMs;
-            })
-            .sort((a, b) => getMillis(b.timestamp) - getMillis(a.timestamp));
-          setTransfers(list);
-          setLoading(false);
-          setFetchError(null);
-        },
-        (err) => {
-          if (!active) return;
-          console.error('TransfersTab: Error loading transfers (fallback):', err);
-          setFetchError('Failed to load fund transfers. Please check your connection and try again.');
-          setLoading(false);
-        }
-      );
-    };
-
-    const primaryQuery = query(
-      collection(db, 'financialTransactions'),
-      where('type', '==', 'transfer'),
-      where('timestamp', '>=', startTs),
-      where('timestamp', '<=', endTs),
-      orderBy('timestamp', 'desc'),
-      limit(SAFETY_CAP)
-    );
-
-    unsubPrimary = onSnapshot(
-      primaryQuery,
-      (snapshot) => {
-        if (!active) return;
-        setHitSafetyCap(snapshot.docs.length >= SAFETY_CAP);
-        const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as Transaction));
-        setTransfers(list);
-        setLoading(false);
-        setFetchError(null);
-      },
-      (err: any) => {
-        if (!active) return;
+      try {
+        const primaryQuery = query(
+          collection(db, 'financialTransactions'),
+          where('type', '==', 'transfer'),
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs),
+          orderBy('timestamp', 'desc'),
+          limit(SAFETY_CAP)
+        );
+        const snapshot = await getDocs(primaryQuery);
+        capHit = snapshot.docs.length >= SAFETY_CAP;
+        list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as Transaction));
+      } catch (err: any) {
         console.warn('TransfersTab: Composite query failed, falling back to date-range filter:', err?.message);
-        if (unsubPrimary) {
-          unsubPrimary();
-          unsubPrimary = null;
-        }
-        startFallbackListener();
+        const fallbackQuery = query(
+          collection(db, 'financialTransactions'),
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs),
+          orderBy('timestamp', 'desc'),
+          limit(SAFETY_CAP)
+        );
+        const snapshot = await getDocs(fallbackQuery);
+        capHit = snapshot.docs.length >= SAFETY_CAP;
+        list = snapshot.docs
+          .map((d) => ({ id: d.id, ...d.data() } as Transaction))
+          .filter((t) => t.type === 'transfer');
       }
-    );
+
+      setTransfers(list);
+      setHitSafetyCap(capHit);
+      setActiveRange({ startDate, endDate });
+      setDraftStartDate(startDate);
+      setDraftEndDate(endDate);
+      setFetchError(null);
+
+      if (saveToCache) {
+        const cacheKey = buildReportCacheKey('transfers', { startDate, endDate });
+        const saved = await setCachedReport<Transaction[]>('transfers', cacheKey, list, {
+          startDate,
+          endDate,
+          recordCount: list.length,
+          hitSafetyCap: capHit,
+        });
+        setCacheInfo({
+          savedAt: saved.savedAt,
+          recordCount: saved.recordCount,
+          hitSafetyCap: saved.hitSafetyCap,
+        });
+      }
+    } catch (err) {
+      console.error('TransfersTab: Error loading transfers:', err);
+      setFetchError('Failed to load fund transfers. Please check your connection and try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Restore last cached snapshot on mount (0 Firestore reads on refresh/tab switch)
+  useEffect(() => {
+    if (!profile || initializedFromCache) return;
+    let active = true;
+
+    (async () => {
+      const lastCached = await getLastCachedReport<Transaction[]>('transfers');
+      if (!active) return;
+
+      if (lastCached) {
+        setActiveRange({ startDate: lastCached.startDate, endDate: lastCached.endDate });
+        setDraftStartDate(lastCached.startDate);
+        setDraftEndDate(lastCached.endDate);
+        setTransfers(lastCached.payload || []);
+        setHitSafetyCap(Boolean(lastCached.hitSafetyCap));
+        setCacheInfo({
+          savedAt: lastCached.savedAt,
+          recordCount: lastCached.recordCount,
+          hitSafetyCap: lastCached.hitSafetyCap,
+        });
+        setLoading(false);
+        setInitializedFromCache(true);
+        return;
+      }
+
+      const exactKey = buildReportCacheKey('transfers', {
+        startDate: activeRange.startDate,
+        endDate: activeRange.endDate,
+      });
+      const exactCached = await getCachedReport<Transaction[]>(exactKey);
+      if (!active) return;
+
+      if (exactCached) {
+        setTransfers(exactCached.payload || []);
+        setHitSafetyCap(Boolean(exactCached.hitSafetyCap));
+        setCacheInfo({
+          savedAt: exactCached.savedAt,
+          recordCount: exactCached.recordCount,
+          hitSafetyCap: exactCached.hitSafetyCap,
+        });
+        setLoading(false);
+      } else {
+        setLoading(false);
+      }
+      setInitializedFromCache(true);
+    })();
 
     return () => {
       active = false;
-      if (unsubPrimary) unsubPrimary();
-      if (unsubFallback) unsubFallback();
     };
-  }, [profile?.id, activeRange.startDate, activeRange.endDate]);
+  }, [profile?.id, initializedFromCache]);
+
+  const handleCheckTransferCache = async (startDate: string, endDate: string): Promise<boolean> => {
+    const cacheKey = buildReportCacheKey('transfers', { startDate, endDate });
+    const cached = await getCachedReport<Transaction[]>(cacheKey);
+    if (!cached) return false;
+    setActiveRange({ startDate, endDate });
+    setDraftStartDate(startDate);
+    setDraftEndDate(endDate);
+    setTransfers(cached.payload || []);
+    setHitSafetyCap(Boolean(cached.hitSafetyCap));
+    setCacheInfo({
+      savedAt: cached.savedAt,
+      recordCount: cached.recordCount,
+      hitSafetyCap: cached.hitSafetyCap,
+    });
+    setFetchError(null);
+    return true;
+  };
+
+  const handleClearTransferCache = async () => {
+    await clearReportCache('transfers');
+    setCacheInfo(null);
+    setTransfers([]);
+    setHitSafetyCap(false);
+  };
 
   // Reset pagination whenever filters or range change
   useEffect(() => {
@@ -246,7 +318,8 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
 
       const fallbackCountQuery = query(
         collection(db, 'financialTransactions'),
-        where('type', '==', 'transfer')
+        where('timestamp', '>=', startTs),
+        where('timestamp', '<=', endTs)
       );
       const snap = await getCountFromServer(fallbackCountQuery);
       return snap.data().count || 0;
@@ -256,11 +329,17 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
     }
   };
 
-  const handleResetToToday = () => {
+  const handleResetToToday = async () => {
     const today = getTodayStr();
     setDraftStartDate(today);
     setDraftEndDate(today);
     setActiveRange({ startDate: today, endDate: today });
+    const hit = await handleCheckTransferCache(today, today);
+    if (!hit) {
+      setCacheInfo(null);
+      setTransfers([]);
+      setHitSafetyCap(false);
+    }
   };
 
   // Atomic transfer creation using runTransaction (reads strictly before writes)
@@ -344,8 +423,36 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
           transId: transRef.id,
           sourceName: sourceData.name,
           destName: destData.name,
+          newTransfer: {
+            id: transRef.id,
+            amount,
+            type: 'transfer',
+            status: 'completed',
+            accountId: sourceAccountId,
+            accountName: sourceData.name,
+            toAccountId: destAccountId,
+            toAccountName: destData.name,
+            category: 'Fund Transfer',
+            description,
+            timestamp: now,
+            createdBy: profile?.id || 'anonymous',
+            createdByName: profile?.name || user?.email || 'Staff',
+            accountBalance: newSourceBalance,
+            destAccountBalance: newDestBalance,
+          } as Transaction,
         };
       });
+
+      const todayStr = getTodayStr();
+      if (activeRange.startDate <= todayStr && activeRange.endDate >= todayStr) {
+        setTransfers((prev) => [result.newTransfer, ...prev]);
+        const key = buildReportCacheKey('transfers', activeRange);
+        await patchCachedReport<Transaction[]>(key, (prev) => [result.newTransfer, ...prev]).then((updated) => {
+          if (updated) {
+            setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
+          }
+        });
+      }
 
       await logAction(
         profile,
@@ -471,7 +578,22 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
         };
       });
 
+      const activeKey = buildReportCacheKey('transfers', activeRange);
       if (outcome.mode === 'reverse') {
+        const revFields = {
+          status: 'reversed' as const,
+          reversedAt: Timestamp.now(),
+          reversedBy: profile?.id || 'anonymous',
+          reversedByName: profile?.name || user?.email || 'Admin',
+        };
+        setTransfers((prev) => prev.map((t) => (t.id === targetId ? { ...t, ...revFields } : t)));
+        await patchCachedReport<Transaction[]>(activeKey, (prev) =>
+          prev.map((t) => (t.id === targetId ? { ...t, ...revFields } : t))
+        ).then((updated) => {
+          if (updated) {
+            setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
+          }
+        });
         await logAction(
           profile,
           'REVERSE_TRANSFER',
@@ -481,6 +603,12 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
         );
         toast.success('Transfer reversed and account balances restored.');
       } else if (outcome.mode === 'delete_reversed') {
+        setTransfers((prev) => prev.filter((t) => t.id !== targetId));
+        await patchCachedReport<Transaction[]>(activeKey, (prev) => prev.filter((t) => t.id !== targetId)).then((updated) => {
+          if (updated) {
+            setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
+          }
+        });
         await logAction(
           profile,
           'DELETE_TRANSFER',
@@ -490,6 +618,12 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
         );
         toast.success('Reversed transfer record deleted.');
       } else {
+        setTransfers((prev) => prev.filter((t) => t.id !== targetId));
+        await patchCachedReport<Transaction[]>(activeKey, (prev) => prev.filter((t) => t.id !== targetId)).then((updated) => {
+          if (updated) {
+            setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
+          }
+        });
         await logAction(
           profile,
           'DELETE_TRANSFER',
@@ -560,18 +694,20 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
       <DateRangeQueryGuardrail
         title="FUND TRANSFERS DATE RANGE GUARDRAIL"
         badgeLabel="Firestore Cost Protection"
-        description="Defaults to today's transfers only. Verify exact document reads before loading older or multi-day transfer history."
+        description="Checks browser cache first (0 reads). Loaded transfer history stays saved across refreshes until you click Refresh from Cloud or Clear Cache."
         startDate={draftStartDate}
         endDate={draftEndDate}
         onStartDateChange={setDraftStartDate}
         onEndDateChange={setDraftEndDate}
         calculateDocCount={calculateTransferDocs}
+        onCheckCache={handleCheckTransferCache}
+        cacheInfo={cacheInfo}
+        onRefreshFromCloud={(start, end) => fetchTransfersFromCloud(start, end, true)}
+        onClearCache={handleClearTransferCache}
         targetEntityLabel="transfer records"
-        isQueryApplied={true}
-        activeLoadedRange={{ start: activeRange.startDate, end: activeRange.endDate }}
-        onApplyQuery={(start, end) => {
-          setActiveRange({ startDate: start, endDate: end });
-        }}
+        isQueryApplied={Boolean(cacheInfo || transfers.length > 0)}
+        activeLoadedRange={cacheInfo ? { start: activeRange.startDate, end: activeRange.endDate } : null}
+        onApplyQuery={(start, end) => fetchTransfersFromCloud(start, end, true)}
         onReset={handleResetToToday}
         presets={[
           { label: 'Today', key: 'today' },

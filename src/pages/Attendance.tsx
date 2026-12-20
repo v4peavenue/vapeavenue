@@ -54,7 +54,14 @@ import {
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { DataTablePagination } from '@/components/DataTablePagination';
-import { DateRangeQueryGuardrail } from '@/components/DateRangeQueryGuardrail';
+import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
+import {
+  buildReportCacheKey,
+  getCachedReport,
+  getLastCachedReport,
+  setCachedReport,
+  clearReportCache,
+} from '@/lib/reportCache';
 import { useAuth } from '@/contexts/AuthContext';
 import { useLocations } from '@/contexts/LocationContext';
 import { useSettings } from '@/contexts/SettingsContext';
@@ -244,6 +251,116 @@ export const Attendance: React.FC = () => {
   const activeLocationName = effectiveLocationId
     ? (locations.find(l => l.id === effectiveLocationId)?.name || 'Current Location')
     : undefined;
+
+  const [attCacheInfo, setAttCacheInfo] = useState<GuardrailCacheInfo | null>(null);
+  const [attCacheInit, setAttCacheInit] = useState<boolean>(false);
+  const [isLoadingAttRange, setIsLoadingAttRange] = useState<boolean>(false);
+  const attLocKey = effectiveLocationId || 'all';
+
+  const fetchAttendanceFromCloud = async (startStr: string, endStr: string) => {
+    setIsLoadingAttRange(true);
+    setLoading(true);
+    try {
+      let logs: AttendanceType[] = [];
+      try {
+        const constraints: any[] = [
+          where('date', '>=', startStr),
+          where('date', '<=', endStr),
+        ];
+        if (effectiveLocationId) {
+          constraints.unshift(where('locationId', '==', effectiveLocationId));
+        }
+        const snap = await getDocs(query(collection(db, 'attendance'), ...constraints));
+        logs = snap.docs.map(d => ({ id: d.id, ...d.data() } as AttendanceType));
+      } catch {
+        const snap = await getDocs(
+          query(collection(db, 'attendance'), where('date', '>=', startStr), where('date', '<=', endStr))
+        );
+        logs = snap.docs.map(d => ({ id: d.id, ...d.data() } as AttendanceType));
+        if (effectiveLocationId) {
+          logs = logs.filter(a => a.locationId === effectiveLocationId);
+        }
+      }
+
+      logs.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      setAllLogs(logs);
+      setReportStartDate(startStr);
+      setReportEndDate(endStr);
+      setGuardrailReportStart(startStr);
+      setGuardrailReportEnd(endStr);
+      setIsReportGuardrailApplied(true);
+
+      const cacheKey = buildReportCacheKey('attendance', {
+        locationId: attLocKey,
+        startDate: startStr,
+        endDate: endStr,
+      });
+      const saved = await setCachedReport<AttendanceType[]>('attendance', cacheKey, logs, {
+        locationId: attLocKey,
+        startDate: startStr,
+        endDate: endStr,
+        recordCount: logs.length,
+      });
+      setAttCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount });
+    } catch (err) {
+      console.warn('Attendance: Failed to fetch attendance logs:', err);
+    } finally {
+      setIsLoadingAttRange(false);
+      setLoading(false);
+    }
+  };
+
+  // Restore last cached Attendance snapshot on mount (0 Firestore reads on refresh)
+  useEffect(() => {
+    if (!profile || (!isAdmin && !isManager) || attCacheInit) return;
+    let active = true;
+
+    (async () => {
+      const lastCached = await getLastCachedReport<AttendanceType[]>('attendance');
+      if (!active) return;
+
+      if (lastCached && lastCached.locationId === attLocKey) {
+        setAllLogs(lastCached.payload || []);
+        setReportStartDate(lastCached.startDate);
+        setReportEndDate(lastCached.endDate);
+        setGuardrailReportStart(lastCached.startDate);
+        setGuardrailReportEnd(lastCached.endDate);
+        setIsReportGuardrailApplied(true);
+        setAttCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount });
+        setLoading(false);
+      }
+      setAttCacheInit(true);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [profile?.id, isAdmin, isManager, attLocKey, attCacheInit]);
+
+  const handleCheckAttendanceCache = async (startStr: string, endStr: string): Promise<boolean> => {
+    const cacheKey = buildReportCacheKey('attendance', {
+      locationId: attLocKey,
+      startDate: startStr,
+      endDate: endStr,
+    });
+    const cached = await getCachedReport<AttendanceType[]>(cacheKey);
+    if (!cached) return false;
+    setAllLogs(cached.payload || []);
+    setReportStartDate(startStr);
+    setReportEndDate(endStr);
+    setGuardrailReportStart(startStr);
+    setGuardrailReportEnd(endStr);
+    setIsReportGuardrailApplied(true);
+    setAttCacheInfo({ savedAt: cached.savedAt, recordCount: cached.recordCount });
+    return true;
+  };
+
+  const handleClearAttendanceCache = async () => {
+    await clearReportCache('attendance');
+    setAttCacheInfo(null);
+    setAllLogs([]);
+    setIsReportGuardrailApplied(false);
+  };
 
   const calculateAttendanceDocs = async (startStr: string, endStr: string): Promise<number> => {
     try {
@@ -553,22 +670,9 @@ export const Attendance: React.FC = () => {
     let unsubscribeAllLogs = () => {};
     let unsubscribeRates = () => {};
     if (isAdmin || isManager) {
-      const qLogs = effectiveLocationId
-        ? query(collection(db, 'attendance'), where('locationId', '==', effectiveLocationId))
-        : collection(db, 'attendance');
-
-      unsubscribeAllLogs = onSnapshot(
-        qLogs,
-        (snapshot) => {
-          const logs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AttendanceType));
-          logs.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-          setAllLogs(logs);
-          setLoading(false);
-        }, (error) => {
-          console.warn("Attendance: Error listening to all attendance logs:", error);
-          setLoading(false);
-        }
-      );
+      // Company-wide attendance logs are loaded on-demand via DateRangeQueryGuardrail
+      // and cached in IndexedDB instead of attaching an unbounded full-history listener.
+      setLoading(false);
       unsubscribeRates = onSnapshot(collection(db, 'staffRates'), (snapshot) => {
         setRatesList(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
       }, (error) => {
@@ -2130,21 +2234,21 @@ export const Attendance: React.FC = () => {
                 <DateRangeQueryGuardrail
                   title="ATTENDANCE REPORT DATE GUARDRAIL"
                   badgeLabel="Firestore Cost Protection"
-                  description="Filter staff working hours, tardiness, and absence metrics by date range. Run a server count before fetching company-wide attendance logs."
+                  description="Checks browser cache first (0 reads). Fetches only attendance logs within the chosen date range and keeps them saved across refreshes until you click Refresh or Clear Cache."
                   startDate={guardrailReportStart}
                   endDate={guardrailReportEnd}
                   onStartDateChange={setGuardrailReportStart}
                   onEndDateChange={setGuardrailReportEnd}
                   calculateDocCount={calculateAttendanceDocs}
+                  onCheckCache={handleCheckAttendanceCache}
+                  cacheInfo={attCacheInfo}
+                  onRefreshFromCloud={fetchAttendanceFromCloud}
+                  onClearCache={handleClearAttendanceCache}
                   targetEntityLabel="attendance logs"
                   locationName={activeLocationName}
                   isQueryApplied={isReportGuardrailApplied}
                   activeLoadedRange={isReportGuardrailApplied ? { start: reportStartDate, end: reportEndDate } : null}
-                  onApplyQuery={(sDate, eDate) => {
-                    setReportStartDate(sDate);
-                    setReportEndDate(eDate);
-                    setIsReportGuardrailApplied(true);
-                  }}
+                  onApplyQuery={fetchAttendanceFromCloud}
                   onReset={() => {
                     const now = new Date();
                     const s = format(startOfMonth(now), 'yyyy-MM-dd');
@@ -2154,10 +2258,13 @@ export const Attendance: React.FC = () => {
                     setReportStartDate(s);
                     setReportEndDate(e);
                     setIsReportGuardrailApplied(false);
+                    setAttCacheInfo(null);
+                    setAllLogs([]);
                     try {
                       sessionStorage.removeItem(ATTENDANCE_CACHE_KEY);
                     } catch (err) {}
                   }}
+                  disabled={isLoadingAttRange}
                   presets={[
                     { label: 'Today', key: 'today' },
                     { label: 'This Month', key: 'this_month' },

@@ -13,6 +13,7 @@ import {
   Timestamp, 
   increment,
   getDoc,
+  getDocs,
   writeBatch,
   arrayUnion,
   where,
@@ -21,7 +22,14 @@ import {
 import { db } from '@/lib/firebase';
 import { PurchaseOrder, Product, Location, Supplier, PaymentOption } from '@/types';
 import { Button } from '@/components/ui/button';
-import { DateRangeQueryGuardrail } from '@/components/DateRangeQueryGuardrail';
+import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
+import {
+  buildReportCacheKey,
+  getCachedReport,
+  getLastCachedReport,
+  setCachedReport,
+  clearReportCache,
+} from '@/lib/reportCache';
 import { 
   Table, 
   TableBody, 
@@ -120,6 +128,20 @@ export const Purchasing: React.FC = () => {
     }
   }, [guardrailStartDate, guardrailEndDate, appliedDateRange]);
 
+  const [poCacheInfo, setPoCacheInfo] = useState<GuardrailCacheInfo | null>(null);
+  const [poCacheInit, setPoCacheInit] = useState<boolean>(false);
+  const [isLoadingPOs, setIsLoadingPOs] = useState<boolean>(false);
+  const poLocKey = effectiveLocationId || 'all';
+
+  const getPoMillis = (ts: any): number => {
+    if (!ts) return 0;
+    if (typeof ts.toMillis === 'function') return ts.toMillis();
+    if (typeof ts.toDate === 'function') return ts.toDate().getTime();
+    if (ts.seconds !== undefined && ts.seconds !== null) return ts.seconds * 1000;
+    const d = new Date(ts);
+    return isNaN(d.getTime()) ? 0 : d.getTime();
+  };
+
   const calculatePurchasingDocs = async (startStr: string, endStr: string): Promise<number> => {
     try {
       const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00`));
@@ -154,6 +176,118 @@ export const Purchasing: React.FC = () => {
     }
   };
 
+  const fetchPurchasingFromCloud = async (sDate: string, eDate: string) => {
+    setIsLoadingPOs(true);
+    setLoading(true);
+    const startTs = Timestamp.fromDate(new Date(`${sDate}T00:00:00.000`));
+    const endTs = Timestamp.fromDate(new Date(`${eDate}T23:59:59.999`));
+    const startMs = startTs.toMillis();
+    const endMs = endTs.toMillis();
+
+    try {
+      let orders: PurchaseOrder[] = [];
+      try {
+        const constraints: any[] = [
+          where('createdAt', '>=', startTs),
+          where('createdAt', '<=', endTs),
+          orderBy('createdAt', 'desc'),
+        ];
+        if (effectiveLocationId) {
+          constraints.unshift(where('locationId', '==', effectiveLocationId));
+        }
+        const snap = await getDocs(query(collection(db, 'purchaseOrders'), ...constraints));
+        orders = snap.docs.map(d => ({ id: d.id, ...d.data() } as PurchaseOrder));
+      } catch {
+        const snap = await getDocs(
+          query(collection(db, 'purchaseOrders'), where('createdAt', '>=', startTs), where('createdAt', '<=', endTs), orderBy('createdAt', 'desc'))
+        ).catch(() =>
+          getDocs(query(collection(db, 'purchaseOrders'), limit(2000)))
+        );
+        orders = snap.docs
+          .map(d => ({ id: d.id, ...d.data() } as PurchaseOrder))
+          .filter(po => {
+            const ms = getPoMillis(po.createdAt);
+            return ms >= startMs && ms <= endMs;
+          })
+          .sort((a, b) => getPoMillis(b.createdAt) - getPoMillis(a.createdAt));
+        if (effectiveLocationId) {
+          orders = orders.filter(po => po.locationId === effectiveLocationId);
+        }
+      }
+
+      setPos(orders);
+      setAppliedDateRange({ start: sDate, end: eDate });
+      setGuardrailStartDate(sDate);
+      setGuardrailEndDate(eDate);
+
+      const cacheKey = buildReportCacheKey('purchasing', {
+        locationId: poLocKey,
+        startDate: sDate,
+        endDate: eDate,
+      });
+      const saved = await setCachedReport<PurchaseOrder[]>('purchasing', cacheKey, orders, {
+        locationId: poLocKey,
+        startDate: sDate,
+        endDate: eDate,
+        recordCount: orders.length,
+      });
+      setPoCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount });
+    } catch (err) {
+      console.warn('Purchasing: Failed to fetch purchaseOrders:', err);
+    } finally {
+      setIsLoadingPOs(false);
+      setLoading(false);
+    }
+  };
+
+  // Restore last cached Purchasing snapshot on mount (0 Firestore reads on refresh)
+  useEffect(() => {
+    if (!profile || poCacheInit) return;
+    let active = true;
+
+    (async () => {
+      const lastCached = await getLastCachedReport<PurchaseOrder[]>('purchasing');
+      if (!active) return;
+
+      if (lastCached && lastCached.locationId === poLocKey) {
+        setPos(lastCached.payload || []);
+        setAppliedDateRange({ start: lastCached.startDate, end: lastCached.endDate });
+        setGuardrailStartDate(lastCached.startDate);
+        setGuardrailEndDate(lastCached.endDate);
+        setPoCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount });
+        setLoading(false);
+      }
+      setPoCacheInit(true);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [profile?.id, poLocKey, poCacheInit]);
+
+  const handleCheckPoCache = async (sDate: string, eDate: string): Promise<boolean> => {
+    const cacheKey = buildReportCacheKey('purchasing', {
+      locationId: poLocKey,
+      startDate: sDate,
+      endDate: eDate,
+    });
+    const cached = await getCachedReport<PurchaseOrder[]>(cacheKey);
+    if (!cached) return false;
+    setPos(cached.payload || []);
+    setAppliedDateRange({ start: sDate, end: eDate });
+    setGuardrailStartDate(sDate);
+    setGuardrailEndDate(eDate);
+    setPoCacheInfo({ savedAt: cached.savedAt, recordCount: cached.recordCount });
+    return true;
+  };
+
+  const handleClearPoCache = async () => {
+    await clearReportCache('purchasing');
+    setPoCacheInfo(null);
+    setAppliedDateRange(null);
+    setPos([]);
+  };
+
   useEffect(() => {
     if (!profile) return;
 
@@ -166,18 +300,9 @@ export const Purchasing: React.FC = () => {
       return;
     }
 
-    let q;
-    if (appliedDateRange) {
-      const startTs = Timestamp.fromDate(new Date(`${appliedDateRange.start}T00:00:00`));
-      const endTs = Timestamp.fromDate(new Date(`${appliedDateRange.end}T23:59:59`));
-      q = query(
-        collection(db, 'purchaseOrders'),
-        where('createdAt', '>=', startTs),
-        where('createdAt', '<=', endTs),
-        orderBy('createdAt', 'desc')
-      );
-    } else {
-      q = effectiveLocationId
+    let unsubscribe = () => {};
+    if (poCacheInit && !appliedDateRange) {
+      const q = effectiveLocationId
         ? query(
             collection(db, 'purchaseOrders'),
             where('locationId', '==', effectiveLocationId),
@@ -189,19 +314,19 @@ export const Purchasing: React.FC = () => {
             orderBy('createdAt', 'desc'),
             limit(200)
           );
-    }
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      let orders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as PurchaseOrder));
-      if (effectiveLocationId) {
-        orders = orders.filter(po => po.locationId === effectiveLocationId);
-      }
-      setPos(orders);
-      setLoading(false);
-    }, (error) => {
-      console.warn("Purchasing: Error listening to purchaseOrders:", error);
-      setLoading(false);
-    });
+      unsubscribe = onSnapshot(q, (snapshot) => {
+        let orders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as PurchaseOrder));
+        if (effectiveLocationId) {
+          orders = orders.filter(po => po.locationId === effectiveLocationId);
+        }
+        setPos(orders);
+        setLoading(false);
+      }, (error) => {
+        console.warn("Purchasing: Error listening to purchaseOrders:", error);
+        setLoading(false);
+      });
+    }
 
     const unsubProducts = onSnapshot(collection(db, 'products'), (snapshot) => {
       setProducts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Product)));
@@ -241,7 +366,7 @@ export const Purchasing: React.FC = () => {
       unsubPayments();
       unsubAccounts();
     };
-  }, [profile?.id, user?.uid, isAdmin, isManager]);
+  }, [profile?.id, user?.uid, isAdmin, isManager, effectiveLocationId, poCacheInit, appliedDateRange]);
 
   const handleReceiveStock = async (po: PurchaseOrder) => {
     setIsReceiving(true);
@@ -515,19 +640,21 @@ export const Purchasing: React.FC = () => {
       <DateRangeQueryGuardrail
         title="PURCHASE ORDERS DATE RANGE GUARDRAIL"
         badgeLabel="Firestore Cost Protection"
-        description="Filter purchase orders by date range. Run a server count before fetching PO records from Firestore."
+        description="Checks browser cache first (0 reads). Fetches purchase orders only and keeps loaded ranges saved across refreshes until you click Refresh or Clear Cache."
         startDate={guardrailStartDate}
         endDate={guardrailEndDate}
         onStartDateChange={setGuardrailStartDate}
         onEndDateChange={setGuardrailEndDate}
         calculateDocCount={calculatePurchasingDocs}
+        onCheckCache={handleCheckPoCache}
+        cacheInfo={poCacheInfo}
+        onRefreshFromCloud={fetchPurchasingFromCloud}
+        onClearCache={handleClearPoCache}
         targetEntityLabel="purchase orders"
         locationName={activeLocationName}
         isQueryApplied={!!appliedDateRange}
         activeLoadedRange={appliedDateRange}
-        onApplyQuery={(sDate, eDate) => {
-          setAppliedDateRange({ start: sDate, end: eDate });
-        }}
+        onApplyQuery={fetchPurchasingFromCloud}
         onReset={() => {
           const now = new Date();
           const startStr = format(new Date(now.getFullYear(), now.getMonth(), 1), 'yyyy-MM-dd');
@@ -535,10 +662,12 @@ export const Purchasing: React.FC = () => {
           setGuardrailStartDate(startStr);
           setGuardrailEndDate(endStr);
           setAppliedDateRange(null);
+          setPoCacheInfo(null);
           try {
             sessionStorage.removeItem(PURCHASING_CACHE_KEY);
           } catch (e) {}
         }}
+        disabled={isLoadingPOs}
         presets={[
           { label: 'Today', key: 'today' },
           { label: 'This Month', key: 'this_month' },

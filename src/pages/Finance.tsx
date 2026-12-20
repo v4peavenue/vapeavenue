@@ -177,113 +177,21 @@ export const Finance: React.FC = () => {
           setNewTransaction(prev => prev.accountId ? prev : { ...prev, accountId: accountsList[0].id });
           setExpenseAccountId(prev => prev ? prev : accountsList[0].id);
         }
+        setLoading(false);
       }, (error) => {
         console.warn("Finance: Error listening to accounts:", error);
-      });
-
-      const effectiveLocId = (!isAdmin && !isManager && profile?.locationId)
-        ? profile.locationId
-        : (selectedLocationId !== 'all' ? selectedLocationId : null);
-
-      let qTrans;
-      if (dateRange?.startDate && dateRange?.endDate) {
-        const startTs = Timestamp.fromDate(new Date(`${dateRange.startDate}T00:00:00`));
-        const endTs = Timestamp.fromDate(new Date(`${dateRange.endDate}T23:59:59`));
-        qTrans = query(
-          collection(db, 'financialTransactions'),
-          where('timestamp', '>=', startTs),
-          where('timestamp', '<=', endTs),
-          orderBy('timestamp', 'desc'),
-          limit(2000)
-        );
-      } else {
-        qTrans = effectiveLocId
-          ? query(
-              collection(db, 'financialTransactions'),
-              where('locationId', '==', effectiveLocId),
-              orderBy('timestamp', 'desc'),
-              limit(transLimit)
-            )
-          : query(
-              collection(db, 'financialTransactions'),
-              orderBy('timestamp', 'desc'),
-              limit(transLimit)
-            );
-      }
-      unsubTrans = onSnapshot(qTrans, (snapshot) => {
-        let list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Transaction));
-        if (effectiveLocId) {
-          list = list.filter(t => t.locationId === effectiveLocId);
-        }
-        
-        const deduplicated: Transaction[] = [];
-        const seenKeys = new Set<string>();
-
-        for (const t of list as any[]) {
-          // Keep all non-sale expense transactions by unique document ID
-          if (t.type === 'expense' && !t.saleId) {
-            deduplicated.push(t as Transaction);
-            continue;
-          }
-
-          const refKey = (t.saleId || t.reference || t.description?.match(/#([a-zA-Z0-9]{8})/)?.[1] || '').substring(0, 8);
-          const timeMin = t.timestamp?.seconds ? Math.floor(t.timestamp.seconds / 300) : 0;
-          
-          const key = refKey 
-            ? `${refKey}_${t.accountId}_${t.type}_${Number(t.amount || 0).toFixed(2)}`
-            : `${(t.description || '').toLowerCase()}_${t.accountId}_${t.type}_${Number(t.amount || 0).toFixed(2)}_${timeMin}`;
-
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            deduplicated.push(t as Transaction);
-          }
-        }
-
-        setTransactions(deduplicated);
-        if (!isManagerUser) {
-          setLoading(false);
-        }
-      }, (error) => {
-        console.warn("Finance: Error listening to financialTransactions:", error);
-        if (!isManagerUser) {
-          setLoading(false);
-        }
-      });
-    }
-
-    if (isManagerUser) {
-      const qLogs = query(
-        collection(db, 'audit_logs'), 
-        orderBy('timestamp', 'desc'),
-        limit(100)
-      );
-      unsubLogs = onSnapshot(qLogs, (snapshot) => {
-        const financeLogs = snapshot.docs
-          .map(doc => ({ id: doc.id, ...doc.data() } as AuditLog))
-          .filter(log => 
-            log.action.includes('CREATE_SALE') || 
-            log.action.includes('RECEIVE_STOCK') || 
-            log.action.includes('ITEM_RETURN') ||
-            log.action.includes('UPDATE_ACCOUNT') ||
-            log.action.includes('CREATE_PAYMENT')
-          )
-          .slice(0, 50);
-        setLogs(financeLogs);
-        setLoading(false);
-      }, (error) => {
-        console.warn("Finance: Error listening to audit_logs:", error);
         setLoading(false);
       });
-    } else if (!isStaffUser) {
+    } else {
       setLoading(false);
     }
 
+    // ExpensesTab, TransfersTab, and TransactionLedgerTab each manage their own
+    // strictly scoped, IndexedDB-cached queries so Finance never pre-loads mixed records.
     return () => {
       unsubAccounts();
-      unsubTrans();
-      unsubLogs();
     };
-  }, [profile?.id, user?.uid, isAdmin, isManager, transLimit, dateRange]);
+  }, [profile?.id, user?.uid, isAdmin, isManager]);
 
   const getAccountIcon = (type: string) => {
     switch (type) {

@@ -42,6 +42,7 @@ import {
   Timestamp, 
   setDoc,
   getDoc,
+  getDocs,
   where,
   getCountFromServer
 } from 'firebase/firestore';
@@ -57,7 +58,14 @@ import { logAction } from '@/lib/audit';
 import { OperationType, handleFirestoreError } from '@/lib/firestore-utils';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
-import { DateRangeQueryGuardrail } from '@/components/DateRangeQueryGuardrail';
+import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
+import {
+  buildReportCacheKey,
+  getCachedReport,
+  getLastCachedReport,
+  setCachedReport,
+  clearReportCache,
+} from '@/lib/reportCache';
 import { 
   Table, 
   TableBody, 
@@ -201,6 +209,17 @@ export const SalesHistory: React.FC = () => {
     ? (locations.find(l => l.id === effectiveLocationId)?.name || 'Current Location')
     : undefined;
 
+  const [salesCacheInfo, setSalesCacheInfo] = useState<GuardrailCacheInfo | null>(null);
+  const [salesCacheInit, setSalesCacheInit] = useState<boolean>(false);
+  const [isLoadingSalesRange, setIsLoadingSalesRange] = useState<boolean>(false);
+  const salesLocKey = effectiveLocationId || 'all';
+
+  interface SalesHistoryCachePayload {
+    sales: Sale[];
+    returnTransactions: any[];
+    rawFinancialTransactions: any[];
+  }
+
   const calculateSalesHistoryDocs = async (startStr: string, endStr: string): Promise<number> => {
     try {
       const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00`));
@@ -235,10 +254,14 @@ export const SalesHistory: React.FC = () => {
         }
       };
 
+      const needSales = activeTab === 'sales' || activeTab === 'voids' || activeTab === 'ledger';
+      const needReturns = activeTab === 'voids';
+      const needTrans = activeTab === 'ledger';
+
       const [countSales, countTrans, countReturns] = await Promise.all([
-        safeCount('sales'),
-        safeCount('financialTransactions'),
-        safeCount('returnTransactions')
+        needSales ? safeCount('sales') : Promise.resolve(0),
+        needTrans ? safeCount('financialTransactions') : Promise.resolve(0),
+        needReturns ? safeCount('returnTransactions') : Promise.resolve(0),
       ]);
 
       return countSales + countTrans + countReturns;
@@ -248,13 +271,166 @@ export const SalesHistory: React.FC = () => {
     }
   };
 
-  const handleApplyGuardedDateRange = (sDate: string, eDate: string) => {
+  const fetchSalesHistoryFromCloud = async (sDate: string, eDate: string, targetTab = activeTab) => {
+    setIsLoadingSalesRange(true);
+    setLoading(true);
+    const startTs = Timestamp.fromDate(new Date(`${sDate}T00:00:00.000`));
+    const endTs = Timestamp.fromDate(new Date(`${eDate}T23:59:59.999`));
+
+    const needSales = targetTab === 'sales' || targetTab === 'voids' || targetTab === 'ledger';
+    const needReturns = targetTab === 'voids';
+    const needTrans = targetTab === 'ledger';
+
+    let nextSales: Sale[] = [];
+    let nextReturns: any[] = [];
+    let nextTrans: any[] = [];
+
+    try {
+      await Promise.all([
+        needSales
+          ? getDocs(
+              query(
+                collection(db, 'sales'),
+                where('timestamp', '>=', startTs),
+                where('timestamp', '<=', endTs),
+                orderBy('timestamp', 'desc'),
+                limit(2000)
+              )
+            ).then((snap) => {
+              let list = snap.docs.map(d => ({ id: d.id, ...d.data() } as Sale));
+              if (effectiveLocationId) list = list.filter(s => s.locationId === effectiveLocationId);
+              nextSales = list;
+            })
+          : Promise.resolve(),
+        needReturns
+          ? getDocs(
+              query(
+                collection(db, 'returnTransactions'),
+                where('timestamp', '>=', startTs),
+                where('timestamp', '<=', endTs),
+                orderBy('timestamp', 'desc'),
+                limit(500)
+              )
+            ).then((snap) => {
+              let list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+              if (effectiveLocationId) list = list.filter((r: any) => r.locationId === effectiveLocationId);
+              nextReturns = list;
+            })
+          : Promise.resolve(),
+        needTrans
+          ? getDocs(
+              query(
+                collection(db, 'financialTransactions'),
+                where('timestamp', '>=', startTs),
+                where('timestamp', '<=', endTs),
+                orderBy('timestamp', 'desc'),
+                limit(2000)
+              )
+            ).then((snap) => {
+              let list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+              if (selectedLocationId !== 'all') list = list.filter((t: any) => t.locationId === selectedLocationId);
+              nextTrans = list;
+            })
+          : Promise.resolve(),
+      ]);
+
+      setSales(nextSales);
+      setReturnTransactions(nextReturns);
+      setRawFinancialTransactions(nextTrans);
+      setQueryDateRange({ start: sDate, end: eDate });
+      setDateRange({ start: sDate, end: eDate });
+      setGuardrailStartDate(sDate);
+      setGuardrailEndDate(eDate);
+
+      const cacheKey = buildReportCacheKey('sales-history', {
+        subKey: targetTab,
+        locationId: salesLocKey,
+        startDate: sDate,
+        endDate: eDate,
+      });
+      const saved = await setCachedReport<SalesHistoryCachePayload>(
+        'sales-history',
+        cacheKey,
+        { sales: nextSales, returnTransactions: nextReturns, rawFinancialTransactions: nextTrans },
+        {
+          subKey: targetTab,
+          locationId: salesLocKey,
+          startDate: sDate,
+          endDate: eDate,
+          recordCount: nextSales.length + nextReturns.length + nextTrans.length,
+        }
+      );
+      setSalesCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount });
+    } catch (err) {
+      console.warn('SalesHistory: Error fetching scoped range:', err);
+    } finally {
+      setIsLoadingSalesRange(false);
+      setLoading(false);
+    }
+  };
+
+  // Restore last cached sales history snapshot on mount (0 Firestore reads on refresh)
+  useEffect(() => {
+    if (!profile || salesCacheInit) return;
+    let active = true;
+
+    (async () => {
+      const lastCached = await getLastCachedReport<SalesHistoryCachePayload>('sales-history');
+      if (!active) return;
+
+      if (lastCached && lastCached.locationId === salesLocKey) {
+        setSales(lastCached.payload?.sales || []);
+        setReturnTransactions(lastCached.payload?.returnTransactions || []);
+        setRawFinancialTransactions(lastCached.payload?.rawFinancialTransactions || []);
+        setQueryDateRange({ start: lastCached.startDate, end: lastCached.endDate });
+        setDateRange({ start: lastCached.startDate, end: lastCached.endDate });
+        setGuardrailStartDate(lastCached.startDate);
+        setGuardrailEndDate(lastCached.endDate);
+        setSalesCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount });
+        setLoading(false);
+      }
+      setSalesCacheInit(true);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [profile?.id, salesLocKey, salesCacheInit]);
+
+  const handleCheckSalesHistoryCache = async (sDate: string, eDate: string, targetTab = activeTab): Promise<boolean> => {
+    const cacheKey = buildReportCacheKey('sales-history', {
+      subKey: targetTab,
+      locationId: salesLocKey,
+      startDate: sDate,
+      endDate: eDate,
+    });
+    const cached = await getCachedReport<SalesHistoryCachePayload>(cacheKey);
+    if (!cached) return false;
+    setSales(cached.payload?.sales || []);
+    setReturnTransactions(cached.payload?.returnTransactions || []);
+    setRawFinancialTransactions(cached.payload?.rawFinancialTransactions || []);
     setQueryDateRange({ start: sDate, end: eDate });
     setDateRange({ start: sDate, end: eDate });
+    setGuardrailStartDate(sDate);
+    setGuardrailEndDate(eDate);
+    setSalesCacheInfo({ savedAt: cached.savedAt, recordCount: cached.recordCount });
+    return true;
   };
+
+  const handleClearSalesHistoryCache = async () => {
+    await clearReportCache('sales-history');
+    setSalesCacheInfo(null);
+    setQueryDateRange(null);
+    setSales([]);
+    setReturnTransactions([]);
+    setRawFinancialTransactions([]);
+  };
+
+  const handleApplyGuardedDateRange = (sDate: string, eDate: string) => fetchSalesHistoryFromCloud(sDate, eDate, activeTab);
 
   const handleResetGuardedDateRange = () => {
     setQueryDateRange(null);
+    setSalesCacheInfo(null);
     const today = getTodayDateRange();
     setDateRange(today);
     setGuardrailStartDate(today.start);
@@ -300,39 +476,22 @@ export const SalesHistory: React.FC = () => {
   }, [profile?.id, user?.uid]);
 
   useEffect(() => {
-    if (!profile) return;
-    let q;
-    if (queryDateRange?.start && queryDateRange?.end) {
-      const startTs = Timestamp.fromDate(new Date(`${queryDateRange.start}T00:00:00`));
-      const endTs = Timestamp.fromDate(new Date(`${queryDateRange.end}T23:59:59`));
-      q = query(
-        collection(db, 'sales'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs),
-        orderBy('timestamp', 'desc'),
-        limit(2000)
-      );
-    } else {
-      if (effectiveLocationId) {
-        q = query(
+    if (!profile || !salesCacheInit || queryDateRange) return;
+    if (activeTab !== 'sales' && activeTab !== 'voids' && activeTab !== 'ledger') return;
+    const q = effectiveLocationId
+      ? query(
           collection(db, 'sales'),
           where('locationId', '==', effectiveLocationId),
           orderBy('timestamp', 'desc'),
           limit(300)
-        );
-      } else {
-        q = query(collection(db, 'sales'), orderBy('timestamp', 'desc'), limit(300));
-      }
-    }
+        )
+      : query(collection(db, 'sales'), orderBy('timestamp', 'desc'), limit(300));
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
       let salesList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale));
-      
-      // Filter by global location
       if (effectiveLocationId) {
         salesList = salesList.filter(s => s.locationId === effectiveLocationId);
       }
-      
       setSales(salesList);
       setLoading(false);
     }, (error) => {
@@ -340,7 +499,7 @@ export const SalesHistory: React.FC = () => {
       setLoading(false);
     });
     return () => unsubscribe();
-  }, [effectiveLocationId, profile?.id, queryDateRange]);
+  }, [effectiveLocationId, profile?.id, queryDateRange, salesCacheInit, activeTab]);
 
   useEffect(() => {
     if (!profile) return;
@@ -376,75 +535,41 @@ export const SalesHistory: React.FC = () => {
   }, [effectiveLocationId, profile?.id]);
 
   useEffect(() => {
-    if (!profile) return;
-    let q;
-    if (queryDateRange?.start && queryDateRange?.end) {
-      const startTs = Timestamp.fromDate(new Date(`${queryDateRange.start}T00:00:00`));
-      const endTs = Timestamp.fromDate(new Date(`${queryDateRange.end}T23:59:59`));
-      q = query(
-        collection(db, 'returnTransactions'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs),
-        orderBy('timestamp', 'desc'),
-        limit(500)
-      );
-    } else {
-      if (effectiveLocationId) {
-        q = query(
+    if (!profile || !salesCacheInit || queryDateRange || activeTab !== 'voids') return;
+    const q = effectiveLocationId
+      ? query(
           collection(db, 'returnTransactions'),
           where('locationId', '==', effectiveLocationId),
           orderBy('timestamp', 'desc'),
           limit(200)
-        );
-      } else {
-        q = query(collection(db, 'returnTransactions'), orderBy('timestamp', 'desc'), limit(200));
-      }
-    }
+        )
+      : query(collection(db, 'returnTransactions'), orderBy('timestamp', 'desc'), limit(200));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       let returnsList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      
-      // Filter by global location
       if (effectiveLocationId) {
         returnsList = returnsList.filter((r: any) => r.locationId === effectiveLocationId);
       }
-      
       setReturnTransactions(returnsList);
     }, (error) => {
       console.warn("SalesHistory: Error listening to returnTransactions:", error);
     });
     return () => unsubscribe();
-  }, [effectiveLocationId, profile?.id, queryDateRange]);
+  }, [effectiveLocationId, profile?.id, queryDateRange, salesCacheInit, activeTab]);
 
   useEffect(() => {
-    if (!profile) return;
-    let q;
-    if (queryDateRange?.start && queryDateRange?.end) {
-      const startTs = Timestamp.fromDate(new Date(`${queryDateRange.start}T00:00:00`));
-      const endTs = Timestamp.fromDate(new Date(`${queryDateRange.end}T23:59:59`));
-      q = query(
-        collection(db, 'financialTransactions'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs),
-        orderBy('timestamp', 'desc'),
-        limit(2000)
-      );
-    } else {
-      q = query(collection(db, 'financialTransactions'), orderBy('timestamp', 'desc'), limit(ledgerLimit));
-    }
+    if (!profile || !salesCacheInit || queryDateRange || activeTab !== 'ledger') return;
+    const q = query(collection(db, 'financialTransactions'), orderBy('timestamp', 'desc'), limit(ledgerLimit));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       let list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      
-      // Filter by global location
       if (selectedLocationId !== 'all') {
         list = list.filter((t: any) => t.locationId === selectedLocationId);
       }
-      
       setRawFinancialTransactions(list);
     }, (error) => {
       console.warn("Ledger error loading financial transactions:", error);
     });
     return () => unsubscribe();
-  }, [selectedLocationId, profile?.id, ledgerLimit, queryDateRange]);
+  }, [selectedLocationId, profile?.id, ledgerLimit, queryDateRange, salesCacheInit, activeTab]);
 
   const getPaymentMethodName = React.useCallback((id: string, splits?: any[]) => {
     if (!id) return '';
@@ -1705,20 +1830,25 @@ export const SalesHistory: React.FC = () => {
 
       {/* Date Range Query Guardrail & Cost Estimator */}
       <DateRangeQueryGuardrail
-        title="DATE RANGE QUERY GUARDRAIL"
+        title="SALES HISTORY DATE RANGE GUARDRAIL"
         badgeLabel="Firestore Cost Protection"
-        description="Select a historical date range for Sales, Voids, and Ledgers. Calculates exact matching document reads prior to fetching data to avoid unexpected charges."
+        description="Checks browser cache first (0 reads). Fetches only the collections needed for the active tab and keeps them saved across refreshes until you click Refresh or Clear Cache."
         startDate={guardrailStartDate}
         endDate={guardrailEndDate}
         onStartDateChange={setGuardrailStartDate}
         onEndDateChange={setGuardrailEndDate}
         calculateDocCount={calculateSalesHistoryDocs}
-        targetEntityLabel="sales & ledger records"
+        onCheckCache={(sDate, eDate) => handleCheckSalesHistoryCache(sDate, eDate, activeTab)}
+        cacheInfo={salesCacheInfo}
+        onRefreshFromCloud={(sDate, eDate) => fetchSalesHistoryFromCloud(sDate, eDate, activeTab)}
+        onClearCache={handleClearSalesHistoryCache}
+        targetEntityLabel={activeTab === 'ledger' ? 'sales & ledger records' : activeTab === 'voids' ? 'sales & return records' : 'sales records'}
         locationName={activeLocationName}
         isQueryApplied={!!queryDateRange}
         activeLoadedRange={queryDateRange}
         onApplyQuery={handleApplyGuardedDateRange}
         onReset={handleResetGuardedDateRange}
+        disabled={isLoadingSalesRange}
         presets={[
           { label: 'Today', key: 'today' },
           { label: 'This Month', key: 'this_month' },

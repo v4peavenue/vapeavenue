@@ -43,7 +43,14 @@ import { Switch } from '@/components/ui/switch';
 import { migrateCustomerLoyaltyCounts, MigrationResult } from '@/lib/loyalty-migrations';
 import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc, query, orderBy, limit, getDocs, writeBatch, Timestamp, setDoc, deleteField, getDoc, increment, where, getCountFromServer } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { DateRangeQueryGuardrail } from '@/components/DateRangeQueryGuardrail';
+import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
+import {
+  buildReportCacheKey,
+  getCachedReport,
+  getLastCachedReport,
+  setCachedReport,
+  clearReportCache,
+} from '@/lib/reportCache';
 import { Category, Supplier, UserProfile, Location, Invite, AuditLog, Customer, Product, PromoCode, PaymentOption, Sale } from '@/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -162,6 +169,10 @@ export const Settings: React.FC = () => {
   const [guardrailAuditEnd, setGuardrailAuditEnd] = useState(() => new Date().toISOString().split('T')[0]);
   const [isAuditGuardrailApplied, setIsAuditGuardrailApplied] = useState(false);
 
+  const [auditCacheInfo, setAuditCacheInfo] = useState<GuardrailCacheInfo | null>(null);
+  const [auditCacheInit, setAuditCacheInit] = useState<boolean>(false);
+  const [isLoadingAudit, setIsLoadingAudit] = useState<boolean>(false);
+
   const calculateAuditDocs = async (startStr: string, endStr: string): Promise<number> => {
     try {
       const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00`));
@@ -177,6 +188,96 @@ export const Settings: React.FC = () => {
       console.warn("calculateAuditDocs failed, returning 0:", err?.message);
       return 0;
     }
+  };
+
+  const fetchAuditFromCloud = async (startStr: string, endStr: string) => {
+    if (!isAdmin) return;
+    setIsLoadingAudit(true);
+    try {
+      const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00.000`));
+      const endTs = Timestamp.fromDate(new Date(`${endStr}T23:59:59.999`));
+      const snap = await getDocs(
+        query(
+          collection(db, 'audit_logs'),
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs),
+          orderBy('timestamp', 'desc'),
+          limit(500)
+        )
+      );
+      const list = snap.docs.map(d => ({ id: d.id, ...d.data() } as AuditLog));
+      setAuditLogs(list);
+      setAuditStartDate(startStr);
+      setAuditEndDate(endStr);
+      setGuardrailAuditStart(startStr);
+      setGuardrailAuditEnd(endStr);
+      setIsAuditGuardrailApplied(true);
+
+      const cacheKey = buildReportCacheKey('settings-audit', {
+        startDate: startStr,
+        endDate: endStr,
+      });
+      const saved = await setCachedReport<AuditLog[]>('settings-audit', cacheKey, list, {
+        startDate: startStr,
+        endDate: endStr,
+        recordCount: list.length,
+        hitSafetyCap: snap.docs.length >= 500,
+      });
+      setAuditCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount, hitSafetyCap: saved.hitSafetyCap });
+    } catch (err) {
+      console.warn("Settings: Failed to fetch audit_logs:", err);
+    } finally {
+      setIsLoadingAudit(false);
+    }
+  };
+
+  // Restore last cached audit logs on mount (0 Firestore reads on refresh)
+  useEffect(() => {
+    if (!isAdmin || auditCacheInit) return;
+    let active = true;
+
+    (async () => {
+      const lastCached = await getLastCachedReport<AuditLog[]>('settings-audit');
+      if (!active) return;
+
+      if (lastCached) {
+        setAuditLogs(lastCached.payload || []);
+        setAuditStartDate(lastCached.startDate);
+        setAuditEndDate(lastCached.endDate);
+        setGuardrailAuditStart(lastCached.startDate);
+        setGuardrailAuditEnd(lastCached.endDate);
+        setIsAuditGuardrailApplied(true);
+        setAuditCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount, hitSafetyCap: lastCached.hitSafetyCap });
+      }
+      setAuditCacheInit(true);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [isAdmin, auditCacheInit]);
+
+  const handleCheckAuditCache = async (startStr: string, endStr: string): Promise<boolean> => {
+    const cacheKey = buildReportCacheKey('settings-audit', { startDate: startStr, endDate: endStr });
+    const cached = await getCachedReport<AuditLog[]>(cacheKey);
+    if (!cached) return false;
+    setAuditLogs(cached.payload || []);
+    setAuditStartDate(startStr);
+    setAuditEndDate(endStr);
+    setGuardrailAuditStart(startStr);
+    setGuardrailAuditEnd(endStr);
+    setIsAuditGuardrailApplied(true);
+    setAuditCacheInfo({ savedAt: cached.savedAt, recordCount: cached.recordCount, hitSafetyCap: cached.hitSafetyCap });
+    return true;
+  };
+
+  const handleClearAuditCache = async () => {
+    await clearReportCache('settings-audit');
+    setAuditCacheInfo(null);
+    setAuditLogs([]);
+    setAuditStartDate('');
+    setAuditEndDate('');
+    setIsAuditGuardrailApplied(false);
   };
   const [isRevertDialogOpen, setIsRevertDialogOpen] = useState(false);
   const [revertLog, setRevertLog] = useState<AuditLog | null>(null);
@@ -256,7 +357,6 @@ export const Settings: React.FC = () => {
 
     let unsubscribeUsers: () => void = () => {};
     let unsubscribeInvites: () => void = () => {};
-    let unsubscribeAudit: () => void = () => {};
 
     if (isAdmin || isManager) {
       unsubscribeUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
@@ -271,26 +371,6 @@ export const Settings: React.FC = () => {
       });
     }
 
-    if (isAdmin) {
-      let auditQuery = query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(100));
-      if (auditStartDate && auditEndDate) {
-        const startTs = Timestamp.fromDate(new Date(`${auditStartDate}T00:00:00`));
-        const endTs = Timestamp.fromDate(new Date(`${auditEndDate}T23:59:59`));
-        auditQuery = query(
-          collection(db, 'audit_logs'),
-          where('timestamp', '>=', startTs),
-          where('timestamp', '<=', endTs),
-          orderBy('timestamp', 'desc'),
-          limit(500)
-        );
-      }
-      unsubscribeAudit = onSnapshot(auditQuery, (snapshot) => {
-        setAuditLogs(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AuditLog)));
-      }, (error) => {
-        console.warn("Settings: Error listening to audit_logs:", error);
-      });
-    }
-
     return () => {
       unsubscribeLocs();
       unsubscribePromos();
@@ -300,9 +380,20 @@ export const Settings: React.FC = () => {
       unsubscribeSales();
       unsubscribeUsers();
       unsubscribeInvites();
-      unsubscribeAudit();
     };
-  }, [profile?.id, isAdmin, auditStartDate, auditEndDate]);
+  }, [profile?.id, isAdmin, isManager]);
+
+  // Separate default recent audit log listener only when no guardrail range/cache is active
+  useEffect(() => {
+    if (!isAdmin || !auditCacheInit || isAuditGuardrailApplied) return;
+    const recentAuditQuery = query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(100));
+    const unsubscribeAudit = onSnapshot(recentAuditQuery, (snapshot) => {
+      setAuditLogs(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AuditLog)));
+    }, (error) => {
+      console.warn("Settings: Error listening to recent audit_logs:", error);
+    });
+    return () => unsubscribeAudit();
+  }, [isAdmin, auditCacheInit, isAuditGuardrailApplied]);
 
   useEffect(() => {
     if (profile) setProfileName(profile.name || '');
@@ -2745,20 +2836,20 @@ ${profile?.name || 'Vape Avenue Admin'}`;
               <DateRangeQueryGuardrail
                 title="AUDIT LOG QUERY GUARDRAIL"
                 badgeLabel="Firestore Read Optimization"
-                description="Query specific historical audit trail logs by date range. Estimates document count before fetching to optimize database reads."
+                description="Checks browser cache first (0 reads). Changing audit dates fetches only audit logs and never re-reads other settings collections."
                 startDate={guardrailAuditStart}
                 endDate={guardrailAuditEnd}
                 onStartDateChange={setGuardrailAuditStart}
                 onEndDateChange={setGuardrailAuditEnd}
                 calculateDocCount={calculateAuditDocs}
+                onCheckCache={handleCheckAuditCache}
+                cacheInfo={auditCacheInfo}
+                onRefreshFromCloud={fetchAuditFromCloud}
+                onClearCache={handleClearAuditCache}
                 targetEntityLabel="audit log entries"
                 isQueryApplied={isAuditGuardrailApplied}
                 activeLoadedRange={isAuditGuardrailApplied && auditStartDate && auditEndDate ? { start: auditStartDate, end: auditEndDate } : null}
-                onApplyQuery={(sDate, eDate) => {
-                  setAuditStartDate(sDate);
-                  setAuditEndDate(eDate);
-                  setIsAuditGuardrailApplied(true);
-                }}
+                onApplyQuery={fetchAuditFromCloud}
                 onReset={() => {
                   const d = new Date();
                   d.setDate(d.getDate() - 30);
@@ -2769,7 +2860,9 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                   setAuditStartDate('');
                   setAuditEndDate('');
                   setIsAuditGuardrailApplied(false);
+                  setAuditCacheInfo(null);
                 }}
+                disabled={isLoadingAudit}
                 presets={[
                   { label: 'Today', key: 'today' },
                   { label: 'Last 7 Days', key: 'last_7_days' },

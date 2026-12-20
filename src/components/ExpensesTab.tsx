@@ -13,11 +13,19 @@ import { Badge } from '@/components/ui/badge';
 import { DataTablePagination } from '@/components/DataTablePagination';
 import { TrendingDown, Trash2, Database, RotateCcw } from 'lucide-react';
 import { db } from '@/lib/firebase';
-import { collection, addDoc, updateDoc, doc, increment, Timestamp, deleteDoc, getCountFromServer, query, where } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, doc, increment, Timestamp, deleteDoc, getCountFromServer, getDocs, query, where, orderBy, limit } from 'firebase/firestore';
 import { logAction } from '@/lib/audit';
 import { toast } from 'sonner';
 import { FinancialAccount, Transaction } from '@/types';
-import { DateRangeQueryGuardrail } from '@/components/DateRangeQueryGuardrail';
+import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
+import {
+  buildReportCacheKey,
+  getCachedReport,
+  getLastCachedReport,
+  setCachedReport,
+  patchCachedReport,
+  clearReportCache,
+} from '@/lib/reportCache';
 
 interface ExpensesTabProps {
   accounts: FinancialAccount[];
@@ -52,37 +60,191 @@ export const ExpensesTab: React.FC<ExpensesTabProps> = ({
     ? (locations.find(l => l.id === effectiveLocationId)?.name || 'Current Location')
     : undefined;
 
-  // Date Range Read Estimator state
+  const SAFETY_CAP = 2000;
+  const getTodayStr = () => format(new Date(), 'yyyy-MM-dd');
+  const getMillis = (ts: any): number => {
+    if (!ts) return 0;
+    if (typeof ts.toMillis === 'function') return ts.toMillis();
+    if (typeof ts.toDate === 'function') return ts.toDate().getTime();
+    if (ts.seconds !== undefined && ts.seconds !== null) return ts.seconds * 1000;
+    const d = new Date(ts);
+    return isNaN(d.getTime()) ? 0 : d.getTime();
+  };
+
+  // Independent date range & persistent cache state
   const [filterStartDate, setFilterStartDate] = useState<string>(format(startOfMonth(new Date()), 'yyyy-MM-dd'));
-  const [filterEndDate, setFilterEndDate] = useState<string>(format(new Date(), 'yyyy-MM-dd'));
+  const [filterEndDate, setFilterEndDate] = useState<string>(getTodayStr());
+  const [activeRange, setActiveRange] = useState<{ startDate: string; endDate: string } | null>(null);
+  const [loadedExpenses, setLoadedExpenses] = useState<Transaction[]>([]);
+  const [isLoadingExpenses, setIsLoadingExpenses] = useState<boolean>(false);
+  const [hitSafetyCap, setHitSafetyCap] = useState<boolean>(false);
+  const [cacheInfo, setCacheInfo] = useState<GuardrailCacheInfo | null>(null);
+  const [initializedFromCache, setInitializedFromCache] = useState<boolean>(false);
 
-  const calculateExpenseDocs = async (startStr: string, endStr: string): Promise<number> => {
+  const locationCacheKey = effectiveLocationId || 'all';
+
+  const fetchExpensesFromCloud = async (startStr: string, endStr: string) => {
+    setIsLoadingExpenses(true);
+    const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00.000`));
+    const endTs = Timestamp.fromDate(new Date(`${endStr}T23:59:59.999`));
+    const startMs = startTs.toMillis();
+    const endMs = endTs.toMillis();
+
     try {
-      const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00`));
-      const endTs = Timestamp.fromDate(new Date(`${endStr}T23:59:59`));
+      let list: Transaction[] = [];
+      let capHit = false;
 
-      if (effectiveLocationId) {
-        try {
-          const countQuery = query(
+      try {
+        const primaryConstraints: any[] = [
+          where('type', '==', 'expense'),
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs),
+          orderBy('timestamp', 'desc'),
+          limit(SAFETY_CAP),
+        ];
+        if (effectiveLocationId) {
+          primaryConstraints.unshift(where('locationId', '==', effectiveLocationId));
+        }
+        const snap = await getDocs(query(collection(db, 'financialTransactions'), ...primaryConstraints));
+        capHit = snap.docs.length >= SAFETY_CAP;
+        list = snap.docs.map(d => ({ id: d.id, ...d.data() } as Transaction));
+      } catch (e: any) {
+        console.warn('ExpensesTab: Composite query failed, falling back to date-range query:', e?.message);
+        const snap = await getDocs(
+          query(
             collection(db, 'financialTransactions'),
-            where('locationId', '==', effectiveLocationId),
             where('timestamp', '>=', startTs),
-            where('timestamp', '<=', endTs)
-          );
-          const snapshot = await getCountFromServer(countQuery);
-          return snapshot.data().count || 0;
-        } catch (e: any) {
-          console.warn("Composite count query failed (missing index), falling back to date range count:", e?.message);
+            where('timestamp', '<=', endTs),
+            orderBy('timestamp', 'desc'),
+            limit(SAFETY_CAP)
+          )
+        );
+        capHit = snap.docs.length >= SAFETY_CAP;
+        list = snap.docs
+          .map(d => ({ id: d.id, ...d.data() } as Transaction))
+          .filter(t => t.type === 'expense');
+        if (effectiveLocationId) {
+          list = list.filter(t => !t.locationId || t.locationId === effectiveLocationId);
         }
       }
 
-      const fallbackQuery = query(
-        collection(db, 'financialTransactions'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs)
+      setLoadedExpenses(list);
+      setHitSafetyCap(capHit);
+      setActiveRange({ startDate: startStr, endDate: endStr });
+      setFilterStartDate(startStr);
+      setFilterEndDate(endStr);
+
+      const cacheKey = buildReportCacheKey('expenses', {
+        locationId: locationCacheKey,
+        startDate: startStr,
+        endDate: endStr,
+      });
+      const saved = await setCachedReport<Transaction[]>('expenses', cacheKey, list, {
+        locationId: locationCacheKey,
+        startDate: startStr,
+        endDate: endStr,
+        recordCount: list.length,
+        hitSafetyCap: capHit,
+      });
+      setCacheInfo({
+        savedAt: saved.savedAt,
+        recordCount: saved.recordCount,
+        hitSafetyCap: saved.hitSafetyCap,
+      });
+    } catch (err) {
+      console.error('ExpensesTab: Failed to fetch expenses:', err);
+      toast.error('Failed to load expenses. Please try again.');
+    } finally {
+      setIsLoadingExpenses(false);
+    }
+  };
+
+  // Restore last cached snapshot on mount (0 Firestore reads on refresh/tab switch)
+  React.useEffect(() => {
+    if (!profile || initializedFromCache) return;
+    let active = true;
+
+    (async () => {
+      const lastCached = await getLastCachedReport<Transaction[]>('expenses');
+      if (!active) return;
+
+      if (lastCached && lastCached.locationId === locationCacheKey) {
+        setActiveRange({ startDate: lastCached.startDate, endDate: lastCached.endDate });
+        setFilterStartDate(lastCached.startDate);
+        setFilterEndDate(lastCached.endDate);
+        setLoadedExpenses(lastCached.payload || []);
+        setHitSafetyCap(Boolean(lastCached.hitSafetyCap));
+        setCacheInfo({
+          savedAt: lastCached.savedAt,
+          recordCount: lastCached.recordCount,
+          hitSafetyCap: lastCached.hitSafetyCap,
+        });
+      }
+      setInitializedFromCache(true);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [profile?.id, locationCacheKey, initializedFromCache]);
+
+  const handleCheckExpenseCache = async (startStr: string, endStr: string): Promise<boolean> => {
+    const cacheKey = buildReportCacheKey('expenses', {
+      locationId: locationCacheKey,
+      startDate: startStr,
+      endDate: endStr,
+    });
+    const cached = await getCachedReport<Transaction[]>(cacheKey);
+    if (!cached) return false;
+    setActiveRange({ startDate: startStr, endDate: endStr });
+    setFilterStartDate(startStr);
+    setFilterEndDate(endStr);
+    setLoadedExpenses(cached.payload || []);
+    setHitSafetyCap(Boolean(cached.hitSafetyCap));
+    setCacheInfo({
+      savedAt: cached.savedAt,
+      recordCount: cached.recordCount,
+      hitSafetyCap: cached.hitSafetyCap,
+    });
+    return true;
+  };
+
+  const handleClearExpenseCache = async () => {
+    await clearReportCache('expenses');
+    setCacheInfo(null);
+    setActiveRange(null);
+    setLoadedExpenses([]);
+    setHitSafetyCap(false);
+  };
+
+  const calculateExpenseDocs = async (startStr: string, endStr: string): Promise<number> => {
+    try {
+      const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00.000`));
+      const endTs = Timestamp.fromDate(new Date(`${endStr}T23:59:59.999`));
+
+      try {
+        const constraints: any[] = [
+          where('type', '==', 'expense'),
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs),
+        ];
+        if (effectiveLocationId) {
+          constraints.unshift(where('locationId', '==', effectiveLocationId));
+        }
+        const snapshot = await getCountFromServer(query(collection(db, 'financialTransactions'), ...constraints));
+        return snapshot.data().count || 0;
+      } catch (e: any) {
+        console.warn("Composite expense count query failed, falling back to type-only count:", e?.message);
+      }
+
+      const fallbackSnap = await getCountFromServer(
+        query(
+          collection(db, 'financialTransactions'),
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs)
+        )
       );
-      const snapshot = await getCountFromServer(fallbackQuery);
-      return snapshot.data().count || 0;
+      return fallbackSnap.data().count || 0;
     } catch (err: any) {
       console.warn("calculateExpenseDocs failed, returning 0:", err?.message);
       return 0;
@@ -116,6 +278,21 @@ export const ExpensesTab: React.FC<ExpensesTabProps> = ({
         id, 
         'transaction'
       );
+
+      // Update local state and cached snapshot immediately
+      setLoadedExpenses(prev => prev.filter(t => t.id !== id));
+      if (activeRange) {
+        const key = buildReportCacheKey('expenses', {
+          locationId: locationCacheKey,
+          startDate: activeRange.startDate,
+          endDate: activeRange.endDate,
+        });
+        await patchCachedReport<Transaction[]>(key, prev => prev.filter(t => t.id !== id)).then(updated => {
+          if (updated) {
+            setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
+          }
+        });
+      }
 
       toast.success('Expense deleted and funds refunded successfully');
     } catch (error) {
@@ -203,6 +380,36 @@ export const ExpensesTab: React.FC<ExpensesTabProps> = ({
         'transaction'
       );
 
+      const newExpDoc: Transaction = {
+        id: transRef.id,
+        amount: expenseAmount,
+        type: 'expense',
+        accountId: expenseAccountId,
+        accountName: account.name,
+        locationId: locationIdResolved,
+        locationName: location?.name || 'Central',
+        category: expenseCategory,
+        description: expenseDescription,
+        timestamp: Timestamp.now(),
+        createdBy: profile?.id || 'anonymous',
+        createdByName: profile?.name || user?.email || 'Staff',
+        accountBalance: newBalance,
+      };
+      const todayStr = getTodayStr();
+      if (activeRange && activeRange.startDate <= todayStr && activeRange.endDate >= todayStr) {
+        setLoadedExpenses(prev => [newExpDoc, ...prev]);
+        const key = buildReportCacheKey('expenses', {
+          locationId: locationCacheKey,
+          startDate: activeRange.startDate,
+          endDate: activeRange.endDate,
+        });
+        await patchCachedReport<Transaction[]>(key, prev => [newExpDoc, ...prev]).then(updated => {
+          if (updated) {
+            setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
+          }
+        });
+      }
+
       toast.success('Expense recorded successfully!');
       
       // Reset expense form
@@ -216,7 +423,8 @@ export const ExpensesTab: React.FC<ExpensesTabProps> = ({
     }
   };
 
-  const expenseTransactions = transactions.filter(t => {
+  const sourceExpenses = activeRange ? loadedExpenses : (transactions || []);
+  const expenseTransactions = sourceExpenses.filter(t => {
     if (t.type !== 'expense') return false;
     
     // Admins and Managers can view all store/location expenses
@@ -260,30 +468,42 @@ export const ExpensesTab: React.FC<ExpensesTabProps> = ({
     <div className="space-y-6">
       {/* Date Range Query Guardrail & Estimator Card */}
       <DateRangeQueryGuardrail
-        title="DATE RANGE QUERY GUARDRAIL"
+        title="EXPENSES DATE RANGE GUARDRAIL"
         badgeLabel="Firestore Cost Protection"
-        description="Filter expenses by date range. Before running the query, the system calculates exact matching document reads to prevent unexpected database charges."
+        description="Checks browser cache first (0 reads). Fetches expense records only and keeps them saved across refreshes until you click Refresh from Cloud or Clear Cache."
         startDate={filterStartDate}
         endDate={filterEndDate}
         onStartDateChange={setFilterStartDate}
         onEndDateChange={setFilterEndDate}
         calculateDocCount={calculateExpenseDocs}
+        onCheckCache={handleCheckExpenseCache}
+        cacheInfo={cacheInfo}
+        onRefreshFromCloud={fetchExpensesFromCloud}
+        onClearCache={handleClearExpenseCache}
         targetEntityLabel="expense transactions"
         locationName={activeLocationName}
-        isQueryApplied={!!dateRange}
-        activeLoadedRange={dateRange ? { start: dateRange.startDate, end: dateRange.endDate } : null}
-        onApplyQuery={(s, e) => {
-          if (onApplyDateRange) {
-            onApplyDateRange(s, e);
-          }
+        isQueryApplied={Boolean(activeRange)}
+        activeLoadedRange={activeRange ? { start: activeRange.startDate, end: activeRange.endDate } : null}
+        onApplyQuery={fetchExpensesFromCloud}
+        onReset={() => {
+          setActiveRange(null);
+          setLoadedExpenses([]);
+          setCacheInfo(null);
+          setHitSafetyCap(false);
+          if (onResetDateRange) onResetDateRange();
         }}
-        onReset={onResetDateRange}
+        disabled={isLoadingExpenses}
         presets={[
           { label: 'Today', key: 'today' },
           { label: 'This Month', key: 'this_month' },
           { label: 'Last 30 Days', key: 'last_30_days' }
         ]}
       />
+      {hitSafetyCap && (
+        <div className="p-3 rounded-sm border border-amber-200 bg-amber-50 text-xs text-amber-900">
+          Showing the most recent <strong>{SAFETY_CAP.toLocaleString()}</strong> expense records in this range. Narrow the date window to inspect older expenses.
+        </div>
+      )}
 
       {/* Main Containers: Form + History Table */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

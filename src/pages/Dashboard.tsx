@@ -11,7 +11,14 @@ import {
   getCountFromServer
 } from 'firebase/firestore';
 import { OperationType, handleFirestoreError } from '@/lib/firestore-utils';
-import { DateRangeQueryGuardrail } from '@/components/DateRangeQueryGuardrail';
+import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
+import {
+  buildReportCacheKey,
+  getCachedReport,
+  getLastCachedReport,
+  setCachedReport,
+  clearReportCache,
+} from '@/lib/reportCache';
 import { 
   TrendingUp, 
   Package, 
@@ -151,33 +158,68 @@ export const Dashboard: React.FC = () => {
   const [isGuardrailApplied, setIsGuardrailApplied] = useState<boolean>(false);
   const [groupBy, setGroupBy] = useState<'day' | 'month' | 'year'>('day');
 
+  const [cacheInfo, setCacheInfo] = useState<GuardrailCacheInfo | null>(null);
+  const [initializedFromCache, setInitializedFromCache] = useState<boolean>(false);
+  const [isLoadingRange, setIsLoadingRange] = useState<boolean>(false);
+  const dashboardLocKey = effectiveLocationId || 'all';
+
   const calculateDashboardDocs = async (startStr: string, endStr: string): Promise<number> => {
     try {
       const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00`));
       const endTs = Timestamp.fromDate(new Date(`${endStr}T23:59:59`));
 
-      if (effectiveLocationId) {
-        try {
-          const qSales = query(
-            collection(db, 'sales'),
-            where('locationId', '==', effectiveLocationId),
-            where('timestamp', '>=', startTs),
-            where('timestamp', '<=', endTs)
-          );
-          const snapSales = await getCountFromServer(qSales);
-          return snapSales.data().count || 0;
-        } catch (e: any) {
-          console.warn("Composite count query failed (missing index), falling back to date range count:", e?.message);
+      const countSales = async (): Promise<number> => {
+        if (effectiveLocationId) {
+          try {
+            const qSales = query(
+              collection(db, 'sales'),
+              where('locationId', '==', effectiveLocationId),
+              where('timestamp', '>=', startTs),
+              where('timestamp', '<=', endTs)
+            );
+            const snapSales = await getCountFromServer(qSales);
+            return snapSales.data().count || 0;
+          } catch (e: any) {
+            console.warn("Composite sales count query failed, falling back to date range count:", e?.message);
+          }
         }
-      }
+        const qSales = query(
+          collection(db, 'sales'),
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs)
+        );
+        const snapSales = await getCountFromServer(qSales);
+        return snapSales.data().count || 0;
+      };
 
-      const qSales = query(
-        collection(db, 'sales'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs)
-      );
-      const snapSales = await getCountFromServer(qSales);
-      return snapSales.data().count || 0;
+      const countAttendance = async (): Promise<number> => {
+        if (activeDashboardTab !== 'performance') return 0;
+        if (effectiveLocationId) {
+          try {
+            const qAtt = query(
+              collection(db, 'attendance'),
+              where('locationId', '==', effectiveLocationId),
+              where('date', '>=', startStr),
+              where('date', '<=', endStr)
+            );
+            const snapAtt = await getCountFromServer(qAtt);
+            return snapAtt.data().count || 0;
+          } catch {
+            // Fall through to single-field date count
+          }
+        }
+        const snapAtt = await getCountFromServer(
+          query(
+            collection(db, 'attendance'),
+            where('date', '>=', startStr),
+            where('date', '<=', endStr)
+          )
+        ).catch(() => null);
+        return snapAtt?.data().count || 0;
+      };
+
+      const [salesCount, attCount] = await Promise.all([countSales(), countAttendance()]);
+      return salesCount + attCount;
     } catch (e: any) {
       console.warn("calculateDashboardDocs failed, returning 0:", e?.message);
       return 0;
@@ -317,158 +359,315 @@ export const Dashboard: React.FC = () => {
       console.warn("Dashboard: Error listening to users:", error);
     });
 
-    const unsubscribeAttendance = onSnapshot(collection(db, 'attendance'), (snapshot) => {
-      setAllAttendance(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AttendanceType)));
-    }, (error) => {
-      console.warn("Dashboard: Error listening to attendance:", error);
-    });
-
     return () => {
       unsubscribeProducts();
       unsubscribeAudit();
       unsubscribePayments();
       unsubscribeAccounts();
       unsubscribeUsers();
-      unsubscribeAttendance();
     };
   }, [isAdmin, selectedLocationId, locations]);
 
-  // 2. Date range dependent sales listener (only runs when Guardrail query is confirmed by user)
-  useEffect(() => {
-    if (!isAdmin || !isGuardrailApplied) {
-      setFilteredSales([]);
-      setRecentSales([]);
-      setTopProducts([]);
-      setChartData([]);
-      setLocationChartData([]);
-      setStats(prev => ({ ...prev, totalSales: 0, totalOrders: 0 }));
-      setLoading(false);
-      return;
+  interface DashboardCachePayload {
+    sales: Sale[];
+    attendance: AttendanceType[];
+  }
+
+  const computeDashboardVisuals = (sales: Sale[], startDate: Date, endDate: Date) => {
+    setFilteredSales(sales);
+    const totalSales = sales.reduce((sum, s) => {
+      const returnedAmount = (s.items || []).reduce((subSum, item) => subSum + ((item.price ?? 0) * (item.returnedQuantity || 0)), 0);
+      const netTotal = Math.max(0, (s.total ?? 0) - returnedAmount);
+      return sum + netTotal;
+    }, 0);
+    setStats(prev => ({ ...prev, totalSales, totalOrders: sales.length }));
+    setRecentSales(sales.slice(0, 5));
+
+    const productSales: { [key: string]: { name: string, quantity: number, total: number } } = {};
+    sales.forEach(sale => {
+      (sale.items || []).forEach(item => {
+        if (!productSales[item.productId]) {
+          productSales[item.productId] = { name: item.name, quantity: 0, total: 0 };
+        }
+        const netQty = Math.max(0, item.quantity - (item.returnedQuantity || 0));
+        const netSubtotal = item.quantity > 0 ? (item.subtotal / item.quantity) * netQty : 0;
+        productSales[item.productId].quantity += netQty;
+        productSales[item.productId].total += netSubtotal;
+      });
+    });
+    setTopProducts(Object.values(productSales).sort((a, b) => b.total - a.total).slice(0, 5));
+
+    let interval: Date[] = [];
+    if (groupBy === 'day') {
+      interval = eachDayOfInterval({ start: startDate, end: endDate });
+    } else if (groupBy === 'month') {
+      interval = eachMonthOfInterval({ start: startDate, end: endDate });
+    } else {
+      interval = eachYearOfInterval({ start: startDate, end: endDate });
     }
 
-    const startDate = activeDateRange.start;
-    const endDate = activeDateRange.end;
+    const revenueData = interval.map(date => {
+      let bucketSales: Sale[] = [];
+      let label = '';
+      let subLabel = '';
+      if (groupBy === 'day') {
+        bucketSales = sales.filter(s => isSameDay(parseTimestampDate(s.timestamp), date));
+        label = format(date, 'dd');
+        subLabel = format(date, 'MMM yy');
+      } else if (groupBy === 'month') {
+        bucketSales = sales.filter(s => isSameMonth(parseTimestampDate(s.timestamp), date));
+        label = format(date, 'MMM');
+        subLabel = format(date, 'yyyy');
+      } else {
+        bucketSales = sales.filter(s => isSameYear(parseTimestampDate(s.timestamp), date));
+        label = format(date, 'yyyy');
+      }
+      return {
+        name: label,
+        subLabel,
+        amount: bucketSales.reduce((sum, s) => {
+          const returnedAmount = (s.items || []).reduce((subSum, item) => subSum + ((item.price ?? 0) * (item.returnedQuantity || 0)), 0);
+          return sum + Math.max(0, (s.total ?? 0) - returnedAmount);
+        }, 0),
+        orders: bucketSales.length,
+        fullDate: date
+      };
+    });
+    setChartData(revenueData);
 
-    const salesQuery = query(
-      collection(db, 'sales'),
-      where('timestamp', '>=', Timestamp.fromDate(startDate)),
-      where('timestamp', '<=', Timestamp.fromDate(endDate)),
-      orderBy('timestamp', 'desc')
-    );
+    const locationData = interval.map(date => {
+      const item: any = {
+        name: groupBy === 'day' ? format(date, 'dd') : (groupBy === 'month' ? format(date, 'MMM') : format(date, 'yyyy')),
+        subLabel: groupBy === 'day' ? format(date, 'MMM yy') : (groupBy === 'month' ? format(date, 'yyyy') : ''),
+        fullDate: date
+      };
+      locations.forEach(loc => {
+        let locSales = sales.filter(s => s.locationId === loc.id);
+        if (groupBy === 'day') {
+          locSales = locSales.filter(s => isSameDay(parseTimestampDate(s.timestamp), date));
+        } else if (groupBy === 'month') {
+          locSales = locSales.filter(s => isSameMonth(parseTimestampDate(s.timestamp), date));
+        } else {
+          locSales = locSales.filter(s => isSameYear(parseTimestampDate(s.timestamp), date));
+        }
+        item[loc.name] = locSales.reduce((sum, s) => {
+          const returnedAmount = (s.items || []).reduce((subSum, item) => subSum + ((item.price ?? 0) * (item.returnedQuantity || 0)), 0);
+          return sum + Math.max(0, (s.total ?? 0) - returnedAmount);
+        }, 0);
+      });
+      return item;
+    });
+    setLocationChartData(locationData);
+  };
 
-    const unsubscribeSales = onSnapshot(salesQuery, (snapshot) => {
-      let sales = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale));
+  // Recompute chart grouping cleanly in memory when groupBy or locations change (0 Firestore reads)
+  useEffect(() => {
+    if (!isGuardrailApplied || !filteredSales) return;
+    computeDashboardVisuals(filteredSales, activeDateRange.start, activeDateRange.end);
+  }, [groupBy, locations]);
+
+  const fetchDashboardFromCloud = async (sDate: string, eDate: string, targetTab = activeDashboardTab) => {
+    if (!isAdmin) return;
+    setIsLoadingRange(true);
+    setLoading(true);
+
+    const startDateObj = startOfDay(new Date(`${sDate}T00:00:00`));
+    const endDateObj = endOfDay(new Date(`${eDate}T23:59:59`));
+    const startTs = Timestamp.fromDate(startDateObj);
+    const endTs = Timestamp.fromDate(endDateObj);
+
+    try {
+      let sales: Sale[] = [];
+      try {
+        const constraints: any[] = [
+          where('timestamp', '>=', startTs),
+          where('timestamp', '<=', endTs),
+          orderBy('timestamp', 'desc'),
+        ];
+        if (effectiveLocationId) {
+          constraints.unshift(where('locationId', '==', effectiveLocationId));
+        }
+        const snap = await getDocs(query(collection(db, 'sales'), ...constraints));
+        sales = snap.docs.map(d => ({ id: d.id, ...d.data() } as Sale));
+      } catch {
+        const snap = await getDocs(
+          query(
+            collection(db, 'sales'),
+            where('timestamp', '>=', startTs),
+            where('timestamp', '<=', endTs),
+            orderBy('timestamp', 'desc')
+          )
+        );
+        sales = snap.docs.map(d => ({ id: d.id, ...d.data() } as Sale));
+      }
+
       sales = sales.filter(s => s.status !== 'voided' && s.status !== 'pending' && s.status !== 'pending_total_approval' && s.status !== 'pending_promo_approval');
-
       if (effectiveLocationId) {
         sales = sales.filter(s => s.locationId === effectiveLocationId);
       }
-      
-      setFilteredSales(sales);
-      
-      const totalSales = sales.reduce((sum, s) => {
-        const returnedAmount = (s.items || []).reduce((subSum, item) => subSum + ((item.price ?? 0) * (item.returnedQuantity || 0)), 0);
-        const netTotal = Math.max(0, (s.total ?? 0) - returnedAmount);
-        return sum + netTotal;
-      }, 0);
-      setStats(prev => ({ ...prev, totalSales, totalOrders: sales.length }));
-      setRecentSales(sales.slice(0, 5));
 
-      // Top products
-      const productSales: { [key: string]: { name: string, quantity: number, total: number } } = {};
-      sales.forEach(sale => {
-        sale.items.forEach(item => {
-          if (!productSales[item.productId]) {
-            productSales[item.productId] = { name: item.name, quantity: 0, total: 0 };
+      let attendance: AttendanceType[] = [];
+      if (targetTab === 'performance') {
+        try {
+          const attConstraints: any[] = [
+            where('date', '>=', sDate),
+            where('date', '<=', eDate),
+          ];
+          if (effectiveLocationId) {
+            attConstraints.unshift(where('locationId', '==', effectiveLocationId));
           }
-          const netQty = Math.max(0, item.quantity - (item.returnedQuantity || 0));
-          const netSubtotal = item.quantity > 0 ? (item.subtotal / item.quantity) * netQty : 0;
-          productSales[item.productId].quantity += netQty;
-          productSales[item.productId].total += netSubtotal;
-        });
-      });
-
-      const top = Object.values(productSales).sort((a, b) => b.total - a.total).slice(0, 5);
-      setTopProducts(top);
-
-      // Prepare Chart Data
-      let interval: Date[] = [];
-      if (groupBy === 'day') {
-        interval = eachDayOfInterval({ start: startDate, end: endDate });
-      } else if (groupBy === 'month') {
-        interval = eachMonthOfInterval({ start: startDate, end: endDate });
-      } else {
-        interval = eachYearOfInterval({ start: startDate, end: endDate });
+          const attSnap = await getDocs(query(collection(db, 'attendance'), ...attConstraints));
+          attendance = attSnap.docs.map(d => ({ id: d.id, ...d.data() } as AttendanceType));
+        } catch {
+          const attSnap = await getDocs(
+            query(collection(db, 'attendance'), where('date', '>=', sDate), where('date', '<=', eDate))
+          );
+          attendance = attSnap.docs.map(d => ({ id: d.id, ...d.data() } as AttendanceType));
+          if (effectiveLocationId) {
+            attendance = attendance.filter(a => a.locationId === effectiveLocationId);
+          }
+        }
       }
 
-      const revenueData = interval.map(date => {
-        let bucketSales = [];
-        let label = '';
-        let subLabel = '';
+      setCustomStartDate(sDate);
+      setCustomEndDate(eDate);
+      setGuardrailStartDate(sDate);
+      setGuardrailEndDate(eDate);
+      setTimeRange('custom');
+      setIsGuardrailApplied(true);
+      setAllAttendance(attendance);
+      computeDashboardVisuals(sales, startDateObj, endDateObj);
 
-        if (groupBy === 'day') {
-          bucketSales = sales.filter(s => isSameDay(parseTimestampDate(s.timestamp), date));
-          label = format(date, 'dd');
-          subLabel = format(date, 'MMM yy');
-        } else if (groupBy === 'month') {
-          bucketSales = sales.filter(s => isSameMonth(parseTimestampDate(s.timestamp), date));
-          label = format(date, 'MMM');
-          subLabel = format(date, 'yyyy');
-        } else {
-          bucketSales = sales.filter(s => isSameYear(parseTimestampDate(s.timestamp), date));
-          label = format(date, 'yyyy');
+      const cacheKey = buildReportCacheKey('dashboard', {
+        subKey: targetTab,
+        locationId: dashboardLocKey,
+        startDate: sDate,
+        endDate: eDate,
+      });
+      const saved = await setCachedReport<DashboardCachePayload>('dashboard', cacheKey, { sales, attendance }, {
+        subKey: targetTab,
+        locationId: dashboardLocKey,
+        startDate: sDate,
+        endDate: eDate,
+        recordCount: sales.length + attendance.length,
+      });
+      setCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount });
+    } catch (err) {
+      console.warn('Dashboard: Failed to load dashboard data:', err);
+    } finally {
+      setIsLoadingRange(false);
+      setLoading(false);
+    }
+  };
+
+  // Restore last cached Dashboard snapshot on mount (0 Firestore reads on refresh)
+  useEffect(() => {
+    if (!isAdmin || initializedFromCache) return;
+    let active = true;
+
+    (async () => {
+      const lastCached = await getLastCachedReport<DashboardCachePayload>('dashboard');
+      if (!active) return;
+
+      if (lastCached && lastCached.locationId === dashboardLocKey) {
+        const sDate = lastCached.startDate;
+        const eDate = lastCached.endDate;
+        if (lastCached.subKey === 'overview' || lastCached.subKey === 'analysis' || lastCached.subKey === 'performance') {
+          setActiveDashboardTab(lastCached.subKey);
         }
-
-        return {
-          name: label,
-          subLabel,
-          amount: bucketSales.reduce((sum, s) => {
-            const returnedAmount = (s.items || []).reduce((subSum, item) => subSum + ((item.price ?? 0) * (item.returnedQuantity || 0)), 0);
-            return sum + Math.max(0, (s.total ?? 0) - returnedAmount);
-          }, 0),
-          orders: bucketSales.length,
-          fullDate: date
-        };
-      });
-      setChartData(revenueData);
-
-      // Revenue by Location Data
-      const locationData = interval.map(date => {
-        const item: any = {
-          name: groupBy === 'day' ? format(date, 'dd') : (groupBy === 'month' ? format(date, 'MMM') : format(date, 'yyyy')),
-          subLabel: groupBy === 'day' ? format(date, 'MMM yy') : (groupBy === 'month' ? format(date, 'yyyy' ) : ''),
-          fullDate: date
-        };
-
-        locations.forEach(loc => {
-          let locSales = sales.filter(s => s.locationId === loc.id);
-          if (groupBy === 'day') {
-            locSales = locSales.filter(s => isSameDay(parseTimestampDate(s.timestamp), date));
-          } else if (groupBy === 'month') {
-            locSales = locSales.filter(s => isSameMonth(parseTimestampDate(s.timestamp), date));
-          } else {
-            locSales = locSales.filter(s => isSameYear(parseTimestampDate(s.timestamp), date));
-          }
-          item[loc.name] = locSales.reduce((sum, s) => {
-            const returnedAmount = (s.items || []).reduce((subSum, item) => subSum + ((item.price ?? 0) * (item.returnedQuantity || 0)), 0);
-            return sum + Math.max(0, (s.total ?? 0) - returnedAmount);
-          }, 0);
-        });
-
-        return item;
-      });
-      setLocationChartData(locationData);
-
+        setCustomStartDate(sDate);
+        setCustomEndDate(eDate);
+        setGuardrailStartDate(sDate);
+        setGuardrailEndDate(eDate);
+        setTimeRange('custom');
+        setIsGuardrailApplied(true);
+        setAllAttendance(lastCached.payload?.attendance || []);
+        computeDashboardVisuals(
+          lastCached.payload?.sales || [],
+          startOfDay(new Date(`${sDate}T00:00:00`)),
+          endOfDay(new Date(`${eDate}T23:59:59`))
+        );
+        setCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount });
+      }
       setLoading(false);
-    }, (error) => {
-      console.warn("Dashboard: Error listening to sales:", error);
-      setLoading(false);
-    });
+      setInitializedFromCache(true);
+    })();
 
     return () => {
-      unsubscribeSales();
+      active = false;
     };
-  }, [isAdmin, isGuardrailApplied, selectedLocationId, groupBy, locations, activeDateRange.start.getTime(), activeDateRange.end.getTime()]);
+  }, [isAdmin, dashboardLocKey, initializedFromCache]);
+
+  const handleCheckDashboardCache = async (sDate: string, eDate: string): Promise<boolean> => {
+    const exactKey = buildReportCacheKey('dashboard', {
+      subKey: activeDashboardTab,
+      locationId: dashboardLocKey,
+      startDate: sDate,
+      endDate: eDate,
+    });
+    const exact = await getCachedReport<DashboardCachePayload>(exactKey);
+    if (exact) {
+      setCustomStartDate(sDate);
+      setCustomEndDate(eDate);
+      setGuardrailStartDate(sDate);
+      setGuardrailEndDate(eDate);
+      setTimeRange('custom');
+      setIsGuardrailApplied(true);
+      setAllAttendance(exact.payload?.attendance || []);
+      computeDashboardVisuals(
+        exact.payload?.sales || [],
+        startOfDay(new Date(`${sDate}T00:00:00`)),
+        endOfDay(new Date(`${eDate}T23:59:59`))
+      );
+      setCacheInfo({ savedAt: exact.savedAt, recordCount: exact.recordCount });
+      return true;
+    }
+
+    // Overview and Analysis both only use sales — reuse cached sales snapshot if available (0 reads!)
+    if (activeDashboardTab !== 'performance') {
+      const siblingTabs: Array<'overview' | 'analysis' | 'performance'> = ['overview', 'analysis', 'performance'];
+      for (const tab of siblingTabs) {
+        if (tab === activeDashboardTab) continue;
+        const sibKey = buildReportCacheKey('dashboard', {
+          subKey: tab,
+          locationId: dashboardLocKey,
+          startDate: sDate,
+          endDate: eDate,
+        });
+        const sib = await getCachedReport<DashboardCachePayload>(sibKey);
+        if (sib) {
+          setCustomStartDate(sDate);
+          setCustomEndDate(eDate);
+          setGuardrailStartDate(sDate);
+          setGuardrailEndDate(eDate);
+          setTimeRange('custom');
+          setIsGuardrailApplied(true);
+          setAllAttendance(sib.payload?.attendance || []);
+          computeDashboardVisuals(
+            sib.payload?.sales || [],
+            startOfDay(new Date(`${sDate}T00:00:00`)),
+            endOfDay(new Date(`${eDate}T23:59:59`))
+          );
+          setCacheInfo({ savedAt: sib.savedAt, recordCount: (sib.payload?.sales || []).length });
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const handleClearDashboardCache = async () => {
+    await clearReportCache('dashboard');
+    setCacheInfo(null);
+    setFilteredSales([]);
+    setRecentSales([]);
+    setTopProducts([]);
+    setChartData([]);
+    setLocationChartData([]);
+    setAllAttendance([]);
+    setStats(prev => ({ ...prev, totalSales: 0, totalOrders: 0 }));
+    setIsGuardrailApplied(false);
+  };
 
   // Dynamically extract unique categories and brands for the analysis filters
   const categories = useMemo(() => {
@@ -877,22 +1076,21 @@ export const Dashboard: React.FC = () => {
       <DateRangeQueryGuardrail
         title="DASHBOARD DATE RANGE QUERY GUARDRAIL"
         badgeLabel="Firestore Cost Protection"
-        description="Filter dashboard metrics and sales charts by date range. Estimate exact Firestore reads before pulling larger live dataset intervals."
+        description="Checks browser cache first (0 reads). Loads only sales for Overview/Analysis (and date-bounded attendance for Performance), saved across refreshes until you click Refresh or Clear Cache."
         startDate={guardrailStartDate}
         endDate={guardrailEndDate}
         onStartDateChange={setGuardrailStartDate}
         onEndDateChange={setGuardrailEndDate}
         calculateDocCount={calculateDashboardDocs}
-        targetEntityLabel="sales records"
+        onCheckCache={handleCheckDashboardCache}
+        cacheInfo={cacheInfo}
+        onRefreshFromCloud={(sDate, eDate) => fetchDashboardFromCloud(sDate, eDate, activeDashboardTab)}
+        onClearCache={handleClearDashboardCache}
+        targetEntityLabel={activeDashboardTab === 'performance' ? 'sales & attendance records' : 'sales records'}
         locationName={activeLocationName}
         isQueryApplied={isGuardrailApplied}
         activeLoadedRange={isGuardrailApplied ? { start: customStartDate, end: customEndDate } : null}
-        onApplyQuery={(sDate, eDate) => {
-          setCustomStartDate(sDate);
-          setCustomEndDate(eDate);
-          setTimeRange('custom');
-          setIsGuardrailApplied(true);
-        }}
+        onApplyQuery={(sDate, eDate) => fetchDashboardFromCloud(sDate, eDate, activeDashboardTab)}
         onReset={() => {
           const now = new Date();
           const startStr = format(subDays(now, 7), 'yyyy-MM-dd');
@@ -903,7 +1101,16 @@ export const Dashboard: React.FC = () => {
           setCustomEndDate(endStr);
           setTimeRange('7days');
           setIsGuardrailApplied(false);
+          setCacheInfo(null);
+          setFilteredSales([]);
+          setRecentSales([]);
+          setTopProducts([]);
+          setChartData([]);
+          setLocationChartData([]);
+          setAllAttendance([]);
+          setStats(prev => ({ ...prev, totalSales: 0, totalOrders: 0 }));
         }}
+        disabled={isLoadingRange}
         presets={[
           { label: 'Today', key: 'today' },
           { label: 'Last 7 Days', key: '7days' },
