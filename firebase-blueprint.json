@@ -316,20 +316,28 @@
     },
     "FinancialTransaction": {
       "title": "FinancialTransaction",
-      "description": "A manual financial transaction (expense, etc.)",
+      "description": "A financial transaction (income, expense, or internal fund transfer)",
       "type": "object",
       "properties": {
         "amount": { "type": "number" },
-        "type": { "type": "string", "enum": ["income", "expense"] },
+        "type": { "type": "string", "enum": ["income", "expense", "transfer"] },
         "accountId": { "type": "string" },
         "accountName": { "type": "string" },
+        "toAccountId": { "type": "string" },
+        "toAccountName": { "type": "string" },
+        "accountBalance": { "type": "number" },
+        "destAccountBalance": { "type": "number" },
         "locationId": { "type": "string" },
         "locationName": { "type": "string" },
         "category": { "type": "string" },
         "description": { "type": "string" },
         "timestamp": { "type": "string", "format": "date-time" },
         "createdBy": { "type": "string" },
-        "createdByName": { "type": "string" }
+        "createdByName": { "type": "string" },
+        "status": { "type": "string", "enum": ["completed", "reversed"] },
+        "reversedAt": { "type": "string", "format": "date-time" },
+        "reversedBy": { "type": "string" },
+        "reversedByName": { "type": "string" }
       },
       "required": ["amount", "type", "accountId", "accountName", "category", "timestamp", "createdBy"]
     },

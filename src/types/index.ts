@@ -313,9 +313,12 @@ export interface FinancialAccount {
 export interface Transaction {
   id: string;
   amount: number;
-  type: 'income' | 'expense';
+  type: 'income' | 'expense' | 'transfer';
   accountId: string;
   accountName: string;
+  toAccountId?: string;
+  toAccountName?: string;
+  destAccountBalance?: number;
   locationId?: string;
   locationName?: string;
   category: string;
@@ -324,6 +327,12 @@ export interface Transaction {
   createdBy: string;
   createdByName: string;
   accountBalance?: number;
+  status?: 'completed' | 'reversed';
+  reversedAt?: Timestamp;
+  reversedBy?: string;
+  reversedByName?: string;
+  saleId?: string;
+  reference?: string;
 }
 
 export interface Schedule {
