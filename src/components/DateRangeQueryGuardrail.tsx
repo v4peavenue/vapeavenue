@@ -194,17 +194,17 @@ export const DateRangeQueryGuardrail: React.FC<DateRangeQueryGuardrailProps> = (
                 <h4 className="text-xs sm:text-sm font-black text-slate-800 tracking-wider uppercase">
                   {title}
                 </h4>
-                <Badge variant="outline" className="text-[10px] font-bold bg-amber-100/80 text-amber-900 border-amber-200/80 px-2 py-0.5 rounded-full">
+                <Badge variant="outline" className="text-[10px] font-bold bg-amber-100/80 text-amber-900 border-amber-200/80 px-2 py-0.5 rounded-sm">
                   {badgeLabel}
                 </Badge>
                 {locationName && locationName !== 'all' && locationName !== 'All Locations' && (
-                  <Badge variant="outline" className="text-[10px] font-bold bg-blue-50 text-blue-800 border-blue-200 px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <Badge variant="outline" className="text-[10px] font-bold bg-blue-50 text-blue-800 border-blue-200 px-2 py-0.5 rounded-sm flex items-center gap-1">
                     <MapPin className="w-2.5 h-2.5 text-blue-600" />
                     Location: {locationName}
                   </Badge>
                 )}
                 {isAlreadyDisplayed && (
-                  <Badge variant="outline" className="text-[10px] font-bold bg-emerald-100 text-emerald-800 border-emerald-300 px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <Badge variant="outline" className="text-[10px] font-bold bg-emerald-100 text-emerald-800 border-emerald-300 px-2 py-0.5 rounded-sm flex items-center gap-1">
                     <CheckCircle2 className="w-2.5 h-2.5" />
                     Currently Displayed
                   </Badge>

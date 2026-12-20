@@ -125,7 +125,7 @@ export const SearchableMultiSelect: React.FC<SearchableMultiSelectProps> = ({
           {values.length > 0 && (
             <Badge
               variant="outline"
-              className="text-[9px] font-bold bg-indigo-50 text-indigo-700 border-indigo-200 px-1.5 py-0 h-4 rounded-full flex items-center gap-0.5"
+              className="text-[9px] font-bold bg-indigo-50 text-indigo-700 border-indigo-200 px-1.5 py-0 h-4 rounded-sm flex items-center gap-0.5"
             >
               <Check className="w-2.5 h-2.5" />
               {values.length} selected

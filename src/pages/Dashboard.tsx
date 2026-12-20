@@ -920,7 +920,7 @@ export const Dashboard: React.FC = () => {
               <ShieldCheck className="w-8 h-8 text-emerald-600" />
             </div>
             <div className="space-y-2">
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-100/80 text-emerald-800 border border-emerald-300 text-xs font-bold uppercase tracking-wider">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-sm bg-emerald-100/80 text-emerald-800 border border-emerald-300 text-xs font-bold uppercase tracking-wider">
                 <Calculator className="w-3.5 h-3.5 text-emerald-700" />
                 <span>On-Demand Query Active</span>
               </div>
@@ -1754,7 +1754,9 @@ export const Dashboard: React.FC = () => {
             <div className="w-[130px] sm:w-[150px]">
               <Select value={analysisCategory} onValueChange={setAnalysisCategory}>
                 <SelectTrigger className="h-9 text-xs bg-slate-50 border-slate-200 rounded-lg">
-                  <SelectValue placeholder="Category" />
+                  <SelectValue placeholder="Category">
+                    {analysisCategory === 'all' || !analysisCategory ? 'All Categories' : analysisCategory}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {categories.map(cat => (
@@ -1770,7 +1772,9 @@ export const Dashboard: React.FC = () => {
             <div className="w-[120px] sm:w-[140px]">
               <Select value={analysisBrand} onValueChange={setAnalysisBrand}>
                 <SelectTrigger className="h-9 text-xs bg-slate-50 border-slate-200 rounded-lg">
-                  <SelectValue placeholder="Brand" />
+                  <SelectValue placeholder="Brand">
+                    {analysisBrand === 'all' || !analysisBrand ? 'All Brands' : analysisBrand}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {brands.map(brand => (
@@ -1995,7 +1999,12 @@ export const Dashboard: React.FC = () => {
               onValueChange={(val: any) => setPerformanceChartMetric(val)}
             >
               <SelectTrigger className="w-[160px] h-8 bg-white text-xs">
-                <SelectValue placeholder="Select Metric" />
+                <SelectValue placeholder="Select Metric">
+                  {performanceChartMetric === 'units' ? 'Net Units Sold' :
+                   performanceChartMetric === 'hours' ? 'Hours Worked' :
+                   performanceChartMetric === 'revenue' ? 'Revenue Generated' :
+                   performanceChartMetric === 'efficiency' ? 'Units Sold / Hour' : 'Select Metric'}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="units" className="text-xs">Net Units Sold</SelectItem>
@@ -2158,7 +2167,12 @@ export const Dashboard: React.FC = () => {
               {/* Role Filter */}
               <Select value={performanceRole} onValueChange={setPerformanceRole}>
                 <SelectTrigger className="w-[120px] h-8 bg-slate-50/50 text-xs">
-                  <SelectValue placeholder="All Roles" />
+                  <SelectValue placeholder="All Roles">
+                    {performanceRole === 'all' || !performanceRole ? 'All Roles' :
+                     performanceRole === 'staff' ? 'Staff' :
+                     performanceRole === 'manager' ? 'Manager' :
+                     performanceRole === 'admin' ? 'Admin' : performanceRole}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all" className="text-xs">All Roles</SelectItem>

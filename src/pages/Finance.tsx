@@ -822,7 +822,12 @@ export const Finance: React.FC = () => {
                         onValueChange={(v: any) => setNewAccount({ ...newAccount, type: v })}
                       >
                         <SelectTrigger id="acc-type">
-                          <SelectValue />
+                          <SelectValue placeholder="Select type">
+                            {newAccount.type === 'bank' ? 'Bank' :
+                             newAccount.type === 'ewallet' ? 'E-Wallet' :
+                             newAccount.type === 'cash' ? 'Cash' :
+                             newAccount.type === 'card' ? 'Card' : 'Select type'}
+                          </SelectValue>
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="bank">Bank</SelectItem>
@@ -926,7 +931,7 @@ export const Finance: React.FC = () => {
             <p className="text-3xl font-black font-heading mb-1.5 text-white">
               {settings.currency}{totalBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
             </p>
-            <div className="flex items-center gap-1 text-[9px] font-bold bg-white/10 w-fit px-2 py-0.5 rounded-full border border-white/5 text-white/80">
+            <div className="flex items-center gap-1 text-[9px] font-bold bg-white/10 w-fit px-2 py-0.5 rounded-sm border border-white/5 text-white/80">
               <History className="w-2.5 h-2.5" />
               Real-time synchronization active
             </div>

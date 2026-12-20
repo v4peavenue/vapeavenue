@@ -2971,7 +2971,14 @@ export const SalesHistory: React.FC = () => {
                   onValueChange={(v) => setVoidAccountId(v)}
                 >
                   <SelectTrigger id="void-account" className="h-9 text-xs bg-slate-50 border-slate-200">
-                    <SelectValue placeholder="Select financial account" />
+                    <SelectValue placeholder="Select financial account">
+                      {voidAccountId
+                        ? (() => {
+                            const acc = accounts.find(a => a.id === voidAccountId);
+                            return acc ? `${acc.name}${isAdmin ? ` (Balance: ${settings.currency}${(acc.balance ?? 0).toFixed(2)})` : ''}` : 'Select financial account';
+                          })()
+                        : 'Select financial account'}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {accounts.filter(acc => acc.active !== false).map(acc => (
@@ -3158,7 +3165,14 @@ export const SalesHistory: React.FC = () => {
                     onValueChange={(v) => setReverseAccountId(v)}
                   >
                     <SelectTrigger id="reverse-account" className="h-9 text-xs bg-slate-50 border-slate-200">
-                      <SelectValue placeholder="Select financial account" />
+                      <SelectValue placeholder="Select financial account">
+                        {reverseAccountId
+                          ? (() => {
+                              const acc = accounts.find(a => a.id === reverseAccountId);
+                              return acc ? `${acc.name}${isAdmin ? ` (Balance: ${settings.currency}${(acc.balance ?? 0).toFixed(2)})` : ''}` : 'Select financial account';
+                            })()
+                          : 'Select financial account'}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       {accounts.filter(acc => acc.active !== false).map(acc => (

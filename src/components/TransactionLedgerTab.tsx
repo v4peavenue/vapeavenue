@@ -177,105 +177,279 @@ export const TransactionLedgerTab: React.FC<TransactionLedgerTabProps> = ({ acco
     }
   }, [activeRange]);
 
-  // Dual tab-scoped Firestore listeners (strictly bounded by activeRange, Today by default)
+  // Tab-scoped Firestore listeners (strictly filtered to activeRange + active typeFilter)
   useEffect(() => {
     if (!profile) return;
 
-    setLoadingTx(true);
-    setLoadingLogs(true);
+    let active = true;
+    let unsubTransPrimary: (() => void) | null = null;
+    let unsubTransFallback: (() => void) | null = null;
+    let unsubLogsPrimary: (() => void) | null = null;
+    let unsubLogsFallback: (() => void) | null = null;
+
     setFetchError(null);
+
+    const needTx = typeFilter !== 'audit';
+    const needLogs = typeFilter === 'all' || typeFilter === 'audit';
 
     let txCapHit = false;
     let logsCapHit = false;
 
+    const updateCapBanner = () => {
+      if (!active) return;
+      setHitSafetyCap((needTx && txCapHit) || (needLogs && logsCapHit));
+    };
+
     const startTs = Timestamp.fromDate(new Date(`${activeRange.startDate}T00:00:00.000`));
     const endTs = Timestamp.fromDate(new Date(`${activeRange.endDate}T23:59:59.999`));
+    const startMs = startTs.toMillis();
+    const endMs = endTs.toMillis();
 
-    const qTrans = query(
-      collection(db, 'financialTransactions'),
-      where('timestamp', '>=', startTs),
-      where('timestamp', '<=', endTs),
-      orderBy('timestamp', 'desc'),
-      limit(SAFETY_CAP)
-    );
+    // --- 1. Financial Transactions Listener ---
+    if (!needTx) {
+      setTransactions([]);
+      setLoadingTx(false);
+    } else if (typeFilter === 'all') {
+      setLoadingTx(true);
+      const qTransAll = query(
+        collection(db, 'financialTransactions'),
+        where('timestamp', '>=', startTs),
+        where('timestamp', '<=', endTs),
+        orderBy('timestamp', 'desc'),
+        limit(SAFETY_CAP)
+      );
 
-    const qLogs = query(
-      collection(db, 'audit_logs'),
-      where('timestamp', '>=', startTs),
-      where('timestamp', '<=', endTs),
-      orderBy('timestamp', 'desc'),
-      limit(SAFETY_CAP)
-    );
+      unsubTransPrimary = onSnapshot(
+        qTransAll,
+        (snapshot) => {
+          if (!active) return;
+          txCapHit = snapshot.docs.length >= SAFETY_CAP;
+          updateCapBanner();
+          setTransactions(snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as Transaction)));
+          setLoadingTx(false);
+        },
+        (err) => {
+          if (!active) return;
+          console.error('TransactionLedgerTab: Error loading financialTransactions:', err);
+          setFetchError('Failed to load financial transactions. Please check your connection and try again.');
+          setLoadingTx(false);
+        }
+      );
+    } else {
+      setLoadingTx(true);
+      const targetType = typeFilter; // 'income' | 'expense' | 'transfer'
 
-    const unsubTrans = onSnapshot(
-      qTrans,
-      (snapshot) => {
-        txCapHit = snapshot.docs.length >= SAFETY_CAP;
-        setHitSafetyCap(txCapHit || logsCapHit);
-        setTransactions(snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as Transaction)));
-        setLoadingTx(false);
-      },
-      (err) => {
-        console.error('TransactionLedgerTab: Error loading financialTransactions:', err);
-        setFetchError('Failed to load financial transactions. Please check your connection and try again.');
-        setLoadingTx(false);
-      }
-    );
+      const startTypedTxFallback = () => {
+        // Single-field equality query requires no composite index and pulls ONLY the selected type
+        const fallbackQ = query(
+          collection(db, 'financialTransactions'),
+          where('type', '==', targetType),
+          limit(SAFETY_CAP)
+        );
+        unsubTransFallback = onSnapshot(
+          fallbackQ,
+          (snapshot) => {
+            if (!active) return;
+            txCapHit = snapshot.docs.length >= SAFETY_CAP;
+            updateCapBanner();
+            const list = snapshot.docs
+              .map((d) => ({ id: d.id, ...d.data() } as Transaction))
+              .filter((t) => {
+                const ms = getMillis(t.timestamp);
+                return ms >= startMs && ms <= endMs;
+              })
+              .sort((a, b) => getMillis(b.timestamp) - getMillis(a.timestamp));
+            setTransactions(list);
+            setLoadingTx(false);
+          },
+          (err) => {
+            if (!active) return;
+            console.error(`TransactionLedgerTab: Error loading ${targetType} transactions (fallback):`, err);
+            setFetchError(`Failed to load ${targetType} transactions. Please check your connection and try again.`);
+            setLoadingTx(false);
+          }
+        );
+      };
 
-    const unsubLogs = onSnapshot(
-      qLogs,
-      (snapshot) => {
-        logsCapHit = snapshot.docs.length >= SAFETY_CAP;
-        setHitSafetyCap(txCapHit || logsCapHit);
-        const financeLogs = snapshot.docs
-          .map((d) => ({ id: d.id, ...d.data() } as AuditLog))
-          .filter((log) =>
-            FINANCE_AUDIT_KEYWORDS.some((kw) => (log.action || '').includes(kw))
-          );
-        setLogs(financeLogs);
-        setLoadingLogs(false);
-      },
-      (err) => {
-        console.warn('TransactionLedgerTab: Error loading audit_logs:', err);
-        setLogs([]);
-        setLoadingLogs(false);
-      }
-    );
+      const qTransTyped = query(
+        collection(db, 'financialTransactions'),
+        where('type', '==', targetType),
+        where('timestamp', '>=', startTs),
+        where('timestamp', '<=', endTs),
+        orderBy('timestamp', 'desc'),
+        limit(SAFETY_CAP)
+      );
+
+      unsubTransPrimary = onSnapshot(
+        qTransTyped,
+        (snapshot) => {
+          if (!active) return;
+          txCapHit = snapshot.docs.length >= SAFETY_CAP;
+          updateCapBanner();
+          setTransactions(snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as Transaction)));
+          setLoadingTx(false);
+        },
+        (err: any) => {
+          if (!active) return;
+          console.warn(`TransactionLedgerTab: Composite ${targetType} query failed, falling back to type-only filter:`, err?.message);
+          if (unsubTransPrimary) {
+            unsubTransPrimary();
+            unsubTransPrimary = null;
+          }
+          startTypedTxFallback();
+        }
+      );
+    }
+
+    // --- 2. Finance Audit Logs Listener ---
+    if (!needLogs) {
+      setLogs([]);
+      setLoadingLogs(false);
+    } else {
+      setLoadingLogs(true);
+
+      const startFinanceLogsFallback = () => {
+        // Single-field 'in' query requires no composite index and pulls ONLY finance-related audit logs
+        const fallbackLogsQ = query(
+          collection(db, 'audit_logs'),
+          where('action', 'in', FINANCE_AUDIT_KEYWORDS),
+          limit(SAFETY_CAP)
+        );
+        unsubLogsFallback = onSnapshot(
+          fallbackLogsQ,
+          (snapshot) => {
+            if (!active) return;
+            logsCapHit = snapshot.docs.length >= SAFETY_CAP;
+            updateCapBanner();
+            const financeLogs = snapshot.docs
+              .map((d) => ({ id: d.id, ...d.data() } as AuditLog))
+              .filter((log) => {
+                const ms = getMillis(log.timestamp);
+                return ms >= startMs && ms <= endMs;
+              })
+              .sort((a, b) => getMillis(b.timestamp) - getMillis(a.timestamp));
+            setLogs(financeLogs);
+            setLoadingLogs(false);
+          },
+          (err) => {
+            if (!active) return;
+            console.warn('TransactionLedgerTab: Error loading finance audit_logs (fallback):', err);
+            setLogs([]);
+            setLoadingLogs(false);
+          }
+        );
+      };
+
+      const qLogs = query(
+        collection(db, 'audit_logs'),
+        where('action', 'in', FINANCE_AUDIT_KEYWORDS),
+        where('timestamp', '>=', startTs),
+        where('timestamp', '<=', endTs),
+        orderBy('timestamp', 'desc'),
+        limit(SAFETY_CAP)
+      );
+
+      unsubLogsPrimary = onSnapshot(
+        qLogs,
+        (snapshot) => {
+          if (!active) return;
+          logsCapHit = snapshot.docs.length >= SAFETY_CAP;
+          updateCapBanner();
+          setLogs(snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as AuditLog)));
+          setLoadingLogs(false);
+        },
+        (err: any) => {
+          if (!active) return;
+          console.warn('TransactionLedgerTab: Composite audit_logs query failed, falling back to action-only filter:', err?.message);
+          if (unsubLogsPrimary) {
+            unsubLogsPrimary();
+            unsubLogsPrimary = null;
+          }
+          startFinanceLogsFallback();
+        }
+      );
+    }
+
+    updateCapBanner();
 
     return () => {
-      unsubTrans();
-      unsubLogs();
+      active = false;
+      if (unsubTransPrimary) unsubTransPrimary();
+      if (unsubTransFallback) unsubTransFallback();
+      if (unsubLogsPrimary) unsubLogsPrimary();
+      if (unsubLogsFallback) unsubLogsFallback();
     };
-  }, [profile?.id, activeRange.startDate, activeRange.endDate]);
+  }, [profile?.id, activeRange.startDate, activeRange.endDate, typeFilter]);
 
   // Reset to page 1 when filters or date range change
   useEffect(() => {
     setCurrentPage(1);
   }, [searchTerm, typeFilter, accountFilter, activeRange.startDate, activeRange.endDate]);
 
-  // Combined exact read-cost estimator for DateRangeQueryGuardrail
+  // Scoped exact read-cost estimator for DateRangeQueryGuardrail
   const calculateLedgerDocs = async (startStr: string, endStr: string): Promise<number> => {
     try {
       const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00.000`));
       const endTs = Timestamp.fromDate(new Date(`${endStr}T23:59:59.999`));
 
-      const txCountQ = query(
-        collection(db, 'financialTransactions'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs)
-      );
-      const logsCountQ = query(
-        collection(db, 'audit_logs'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs)
-      );
+      const countTransactions = async (): Promise<number> => {
+        if (typeFilter === 'audit') return 0;
+        if (typeFilter === 'all') {
+          const snap = await getCountFromServer(
+            query(
+              collection(db, 'financialTransactions'),
+              where('timestamp', '>=', startTs),
+              where('timestamp', '<=', endTs)
+            )
+          ).catch(() => null);
+          return snap?.data().count || 0;
+        }
+        try {
+          const snap = await getCountFromServer(
+            query(
+              collection(db, 'financialTransactions'),
+              where('type', '==', typeFilter),
+              where('timestamp', '>=', startTs),
+              where('timestamp', '<=', endTs)
+            )
+          );
+          return snap.data().count || 0;
+        } catch {
+          const fallbackSnap = await getCountFromServer(
+            query(
+              collection(db, 'financialTransactions'),
+              where('type', '==', typeFilter)
+            )
+          ).catch(() => null);
+          return fallbackSnap?.data().count || 0;
+        }
+      };
 
-      const [txSnap, logsSnap] = await Promise.all([
-        getCountFromServer(txCountQ).catch(() => null),
-        getCountFromServer(logsCountQ).catch(() => null),
-      ]);
+      const countFinanceLogs = async (): Promise<number> => {
+        if (typeFilter !== 'all' && typeFilter !== 'audit') return 0;
+        try {
+          const snap = await getCountFromServer(
+            query(
+              collection(db, 'audit_logs'),
+              where('action', 'in', FINANCE_AUDIT_KEYWORDS),
+              where('timestamp', '>=', startTs),
+              where('timestamp', '<=', endTs)
+            )
+          );
+          return snap.data().count || 0;
+        } catch {
+          const fallbackSnap = await getCountFromServer(
+            query(
+              collection(db, 'audit_logs'),
+              where('action', 'in', FINANCE_AUDIT_KEYWORDS)
+            )
+          ).catch(() => null);
+          return fallbackSnap?.data().count || 0;
+        }
+      };
 
-      return (txSnap?.data().count || 0) + (logsSnap?.data().count || 0);
+      const [txCount, logsCount] = await Promise.all([countTransactions(), countFinanceLogs()]);
+      return txCount + logsCount;
     } catch (err: any) {
       console.warn('TransactionLedgerTab: calculateLedgerDocs failed:', err?.message);
       return 0;
@@ -437,7 +611,9 @@ export const TransactionLedgerTab: React.FC<TransactionLedgerTabProps> = ({ acco
         <div className="flex items-center gap-2.5 p-3 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
           <span>
-            Reached the safety limit of <strong>{SAFETY_CAP.toLocaleString()}</strong> records per source for this date range. Narrow the date window to see earlier entries.
+            Reached the safety limit of <strong>{SAFETY_CAP.toLocaleString()}</strong>{' '}
+            {typeFilter === 'all' ? 'records per source' : `${typeFilter === 'audit' ? 'finance audit log' : typeFilter} records`}{' '}
+            for this date range. Narrow the date window to see earlier entries.
           </span>
         </div>
       )}

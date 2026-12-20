@@ -47,14 +47,14 @@ try {
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager()
     }),
-    experimentalAutoDetectLongPolling: true,
+    experimentalForceLongPolling: true,
   }, databaseId);
 } catch (err) {
   console.warn("Firestore: Persistent cache initialization failed, falling back to memory cache:", err);
   try {
     firestoreDb = initializeFirestore(app, {
       localCache: memoryLocalCache(),
-      experimentalAutoDetectLongPolling: true,
+      experimentalForceLongPolling: true,
     }, databaseId);
   } catch {
     // If already initialized or fails, retrieve default instance
@@ -62,7 +62,9 @@ try {
   }
 }
 
-// Automatically reconnect Firestore network when device reconnects
+// Automatically reconnect Firestore network when device reconnects.
+// persistentMultipleTabManager() manages multi-tab IndexedDB leases natively;
+// calling terminate() on pagehide can prematurely kill live connections in iframes/reloads.
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
     console.log('Firebase: Browser is online, reconnecting Firestore network.');

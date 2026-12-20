@@ -479,7 +479,15 @@ export const PurchaseOrderForm: React.FC<PurchaseOrderFormProps> = ({
                             }}
                           >
                             <SelectTrigger className="h-8 text-xs bg-white rounded-lg">
-                              <SelectValue placeholder="Method" />
+                              <SelectValue placeholder="Method">
+                                {(() => {
+                                  const mid = watchSplits?.[index]?.methodId;
+                                  if (!mid) return 'Method';
+                                  if (mid === 'cash') return 'Cash';
+                                  if (mid === 'card') return 'Card';
+                                  return paymentOptions.find(o => o.id === mid)?.name || watchSplits?.[index]?.methodName || 'Method';
+                                })()}
+                              </SelectValue>
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="cash">Cash</SelectItem>

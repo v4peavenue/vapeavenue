@@ -4,7 +4,7 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
 
 const buttonVariants = cva(
-  "group/button inline-flex shrink-0 items-center justify-center rounded-lg font-bold whitespace-nowrap transition-all outline-none select-none active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 cursor-pointer",
+  "group/button inline-flex shrink-0 items-center justify-center rounded-md font-bold whitespace-nowrap transition-all outline-none select-none active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 cursor-pointer",
   {
     variants: {
       variant: {
@@ -21,16 +21,16 @@ const buttonVariants = cva(
       },
       size: {
         default:
-          "h-9 gap-2 px-3 text-xs sm:text-sm rounded-lg",
-        xs: "h-6 gap-1 rounded-md px-2 text-[11px] [&_svg:not([class*='size-'])]:size-3",
-        sm: "h-7 gap-1.5 rounded-md px-2.5 text-xs [&_svg:not([class*='size-'])]:size-3.5",
-        lg: "h-10 gap-2 px-4.5 text-sm sm:text-base rounded-xl",
-        icon: "size-9 rounded-lg",
+          "h-9 gap-2 px-3 text-xs sm:text-sm rounded-md",
+        xs: "h-6 gap-1 rounded-sm px-2 text-[11px] [&_svg:not([class*='size-'])]:size-3",
+        sm: "h-7 gap-1.5 rounded-sm px-2.5 text-xs [&_svg:not([class*='size-'])]:size-3.5",
+        lg: "h-10 gap-2 px-4.5 text-sm sm:text-base rounded-md",
+        icon: "size-9 rounded-md",
         "icon-xs":
-          "size-6 rounded-md [&_svg:not([class*='size-'])]:size-3",
+          "size-6 rounded-sm [&_svg:not([class*='size-'])]:size-3",
         "icon-sm":
-          "size-7 rounded-md",
-        "icon-lg": "size-10 rounded-xl",
+          "size-7 rounded-sm",
+        "icon-lg": "size-10 rounded-md",
       },
     },
     defaultVariants: {

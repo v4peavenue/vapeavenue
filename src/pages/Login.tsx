@@ -234,7 +234,7 @@ export const Login: React.FC = () => {
           </div>
 
           <div>
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-100/80 rounded-full border border-emerald-300 text-emerald-800 text-[11px] font-black uppercase tracking-wider mb-2">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-100/80 rounded-sm border border-emerald-300 text-emerald-800 text-[11px] font-black uppercase tracking-wider mb-2">
               <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
               <span>Vape Avenue Retail ERP</span>
             </div>

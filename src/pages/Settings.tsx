@@ -1901,7 +1901,9 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                         disabled={!isAdmin}
                       >
                         <SelectTrigger className="bg-white border-slate-200 text-xs">
-                          <SelectValue placeholder="Select a role" />
+                          <SelectValue placeholder="Select a role">
+                            {newInvite.role === 'admin' ? 'Administrator' : newInvite.role === 'manager' ? 'Manager' : newInvite.role === 'staff' ? 'Staff' : 'Select a role'}
+                          </SelectValue>
                         </SelectTrigger>
                         <SelectContent>
                           {isAdmin && <SelectItem value="admin">Administrator</SelectItem>}
@@ -2126,7 +2128,12 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                               onValueChange={(val: any) => setRequestRoles(prev => ({ ...prev, [req.id]: val }))}
                             >
                               <SelectTrigger className="w-[100px] h-8 text-xs bg-white border-slate-200">
-                                <SelectValue placeholder="Role" />
+                                <SelectValue placeholder="Role">
+                                  {(() => {
+                                    const r = requestRoles[req.id] || req.role || 'staff';
+                                    return r === 'admin' ? 'Admin' : r === 'manager' ? 'Manager' : 'Staff';
+                                  })()}
+                                </SelectValue>
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="staff">Staff</SelectItem>
@@ -2140,7 +2147,12 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                               onValueChange={(val: any) => setRequestLocations(prev => ({ ...prev, [req.id]: val }))}
                             >
                               <SelectTrigger className="w-[130px] h-8 text-xs bg-white border-slate-200">
-                                <SelectValue placeholder="Branch" />
+                                <SelectValue placeholder="Branch">
+                                  {(() => {
+                                    const lid = requestLocations[req.id] || req.locationId || 'none';
+                                    return lid === 'none' ? 'No Branch' : (locations.find(l => l.id === lid)?.name || 'Branch');
+                                  })()}
+                                </SelectValue>
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="none">No Branch</SelectItem>
@@ -2610,7 +2622,13 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                     }}
                   >
                     <SelectTrigger className="w-[100px] bg-white">
-                      <SelectValue placeholder="Select" />
+                      <SelectValue placeholder="Select">
+                        {settings.currency === '₱' ? '₱ (PHP)' :
+                         settings.currency === '$' ? '$ (USD)' :
+                         settings.currency === '€' ? '€ (EUR)' :
+                         settings.currency === '£' ? '£ (GBP)' :
+                         settings.currency === '¥' ? '¥ (JPY)' : (settings.currency || 'Select')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="₱">₱ (PHP)</SelectItem>
@@ -2717,7 +2735,7 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                   </CardTitle>
                   <CardDescription>Real-time log of all system movements, stock adjustments, and user actions.</CardDescription>
                 </div>
-                <div className="text-xs text-muted-foreground font-medium bg-slate-100 px-3 py-1.5 rounded-full border border-slate-200 self-start md:self-auto">
+                <div className="text-xs text-muted-foreground font-medium bg-slate-100 px-3 py-1.5 rounded-sm border border-slate-200 self-start md:self-auto">
                   Showing <span className="font-bold text-slate-900">{filteredAuditLogs.length}</span> of <span className="font-bold text-slate-900">{auditLogs.length}</span> logs
                 </div>
               </div>
@@ -2942,7 +2960,14 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                   </Label>
                   <Select value={revertAccountId} onValueChange={(val) => setRevertAccountId(val)}>
                     <SelectTrigger className="w-full h-10 bg-slate-50 border-slate-200">
-                      <SelectValue placeholder="Select asset account" />
+                      <SelectValue placeholder="Select asset account">
+                        {revertAccountId
+                          ? (() => {
+                              const acc = accounts.find((a: any) => a.id === revertAccountId);
+                              return acc ? `${acc.name} (Balance: ${settings.currency}${(acc.balance || 0).toFixed(2)})` : 'Select asset account';
+                            })()
+                          : 'Select asset account'}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       {accounts.filter((acc: any) => acc.active !== false).map((acc: any) => (
@@ -3261,7 +3286,9 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                     disabled={editingUser.id === profile?.id || !isAdmin}
                   >
                     <SelectTrigger className="h-10 text-xs font-bold">
-                      <SelectValue />
+                      <SelectValue placeholder="Select role">
+                        {editingUser.role === 'admin' ? 'Admin' : editingUser.role === 'manager' ? 'Manager' : editingUser.role === 'staff' ? 'Staff' : 'Select role'}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       {isAdmin && <SelectItem value="admin">Admin</SelectItem>}
@@ -3279,7 +3306,11 @@ ${profile?.name || 'Vape Avenue Admin'}`;
                     disabled={!isAdmin && (!isManager || editingUser.role === 'admin')}
                   >
                     <SelectTrigger className="h-10 text-xs font-bold">
-                      <SelectValue placeholder="Select Location" />
+                      <SelectValue placeholder="Select Location">
+                        {!editingUser.locationId || editingUser.locationId === 'none'
+                          ? 'No Location'
+                          : (locations.find(l => l.id === editingUser.locationId)?.name || 'Select Location')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="none">No Location</SelectItem>

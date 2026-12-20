@@ -621,7 +621,7 @@ export const StockAdjustmentForm: React.FC<StockAdjustmentFormProps> = ({
                     <currentCategoryConfig.icon className={`w-4 h-4 ${currentCategoryConfig.colorClass}`} />
                     Adjustment Reason / Category *
                   </Label>
-                  <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${currentCategoryConfig.badgeClass}`}>
+                  <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-sm border ${currentCategoryConfig.badgeClass}`}>
                     {currentCategoryConfig.label}
                   </span>
                 </div>

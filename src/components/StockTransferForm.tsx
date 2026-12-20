@@ -370,7 +370,14 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
                   onValueChange={(val) => setValue('fromLocationId', val)}
                 >
                   <SelectTrigger className="bg-white rounded-xl border-slate-200 shadow-2xs font-medium">
-                    <SelectValue placeholder="Select origin branch" />
+                    <SelectValue placeholder="Select origin branch">
+                      {watchFromLocationId
+                        ? (() => {
+                            const loc = locations.find(l => l.id === watchFromLocationId);
+                            return loc ? `${loc.name}${loc.isWarehouse ? ' (Warehouse)' : ''}` : 'Select origin branch';
+                          })()
+                        : 'Select origin branch'}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {locations.map(l => (
@@ -400,7 +407,14 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
                   onValueChange={(val) => setValue('toLocationId', val)}
                 >
                   <SelectTrigger className="bg-white rounded-xl border-slate-200 shadow-2xs font-medium">
-                    <SelectValue placeholder="Select destination branch" />
+                    <SelectValue placeholder="Select destination branch">
+                      {watchToLocationId
+                        ? (() => {
+                            const loc = locations.find(l => l.id === watchToLocationId);
+                            return loc ? `${loc.name}${loc.isWarehouse ? ' (Warehouse)' : ''}` : 'Select destination branch';
+                          })()
+                        : 'Select destination branch'}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {locations.map(l => (

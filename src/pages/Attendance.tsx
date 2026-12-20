@@ -2557,7 +2557,14 @@ export const Attendance: React.FC = () => {
                         <div className="w-56 sm:w-60">
                           <Select value={compareUserFilter} onValueChange={setCompareUserFilter}>
                             <SelectTrigger className="w-full h-9 text-xs bg-white border-slate-200/80 rounded-xl focus:ring-1 focus:ring-[#1A2B4B]">
-                              <SelectValue placeholder="All Staff & Managers" />
+                              <SelectValue placeholder="All Staff & Managers">
+                                {compareUserFilter === 'all' || !compareUserFilter
+                                  ? 'All Staff & Managers'
+                                  : (() => {
+                                      const u = staffAndManagers.find(s => s.id === compareUserFilter);
+                                      return u ? `${u.name || u.email || 'Staff'} (${u.role === 'manager' ? 'Manager' : 'Staff'})` : 'All Staff & Managers';
+                                    })()}
+                              </SelectValue>
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="all">All Staff & Managers</SelectItem>
@@ -2845,7 +2852,7 @@ export const Attendance: React.FC = () => {
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between gap-2">
                             <Label className="text-xs font-semibold text-slate-700">Overtime Hourly Rate ({settings.currency})</Label>
-                            <span className="text-[9px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full flex items-center gap-1 border border-amber-200/80 shrink-0 whitespace-nowrap">
+                            <span className="text-[9px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-sm flex items-center gap-1 border border-amber-200/80 shrink-0 whitespace-nowrap">
                               <span className="w-1.5 h-1.5 bg-amber-500 rounded-full animate-ping" />
                               Locked to Regular Rate
                             </span>
@@ -2870,7 +2877,7 @@ export const Attendance: React.FC = () => {
                           <div className="flex items-center justify-between">
                             <div className="flex items-center gap-1.5">
                               <Label className="text-xs font-bold text-slate-700">Incentives & Extra Pay</Label>
-                              <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200/60">
+                              <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-sm border border-emerald-200/60">
                                 +{settings.currency}{totalIncentivesAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                               </span>
                             </div>
@@ -2967,7 +2974,7 @@ export const Attendance: React.FC = () => {
                           <div className="flex items-center justify-between">
                             <div className="flex items-center gap-1.5">
                               <Label className="text-xs font-bold text-slate-700">Manual Deductions</Label>
-                              <span className="text-[10px] font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-200/60">
+                              <span className="text-[10px] font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-sm border border-rose-200/60">
                                 -{settings.currency}{totalManualDeductionsAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                               </span>
                             </div>
@@ -3108,7 +3115,7 @@ export const Attendance: React.FC = () => {
                             </div>
                           </div>
                           <div className="text-left sm:text-right">
-                            <span className="text-xs font-bold text-[#D4AF37] bg-[#D4AF37]/10 px-2.5 py-1 rounded-full uppercase tracking-wider text-[10px] border border-[#D4AF37]/20">
+                            <span className="text-xs font-bold text-[#D4AF37] bg-[#D4AF37]/10 px-2.5 py-1 rounded-sm uppercase tracking-wider text-[10px] border border-[#D4AF37]/20">
                               CONFIDENTIAL
                             </span>
                             <p className="text-xs text-slate-500 font-semibold mt-1">
@@ -3205,7 +3212,7 @@ export const Attendance: React.FC = () => {
                           <div className="space-y-4">
                             <div className="flex items-center justify-between border-b border-slate-100 pb-2">
                               <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest">2.1 Earnings & Income</h4>
-                              <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full">
+                              <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-sm">
                                 {settings.currency}{(
                                   (payslipData.totalRegularHours * (parseFloat(payslipHourlyRate) || 0)) + 
                                   (payslipData.totalOtHours * (parseFloat(payslipOtRate) || 0)) + 
@@ -3264,7 +3271,7 @@ export const Attendance: React.FC = () => {
                           <div className="space-y-4">
                             <div className="flex items-center justify-between border-b border-slate-100 pb-2">
                               <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest">2.2 Deductions</h4>
-                              <span className="text-[10px] font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-full">
+                              <span className="text-[10px] font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-sm">
                                 -{settings.currency}{(
                                   (payslipData.totalLateDeductedHours * (parseFloat(payslipHourlyRate) || 0)) +
                                   totalManualDeductionsAmount
@@ -3510,7 +3517,13 @@ export const Attendance: React.FC = () => {
                     }}
                   >
                     <SelectTrigger className="bg-white border border-amber-200 h-11 rounded-xl text-xs font-bold text-slate-800 shadow-sm">
-                      <SelectValue placeholder="Select Staff Member" />
+                      <SelectValue placeholder="Select Staff Member">
+                        {(() => {
+                          const targetId = newRequest.userId || profile?.id || '';
+                          const u = allUsers.find(user => user.id === targetId);
+                          return u ? `${u.name || u.email} (${u.role || 'staff'})` : 'Select Staff Member';
+                        })()}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent className="max-h-60">
                       {allUsers.map(u => (
@@ -3542,7 +3555,12 @@ export const Attendance: React.FC = () => {
                   onValueChange={(val) => setNewRequest(prev => ({ ...prev, type: val as any }))}
                 >
                   <SelectTrigger className="bg-slate-50 border-none h-12 rounded-xl text-xs font-bold">
-                    <SelectValue placeholder="Type" />
+                    <SelectValue placeholder="Type">
+                      {newRequest.type === 'leave' ? 'Leave of Absence' :
+                       newRequest.type === 'schedule_change' ? 'Schedule Change' :
+                       newRequest.type === 'time_correction' ? 'Actual Time IN/OUT Change' :
+                       newRequest.type === 'overtime' ? 'Overtime Request (Pre/Post Shift)' : 'Type'}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="leave">Leave of Absence</SelectItem>
@@ -3636,7 +3654,12 @@ export const Attendance: React.FC = () => {
                     }}
                   >
                     <SelectTrigger className="bg-slate-50 border-none h-12 rounded-xl text-xs font-bold">
-                      <SelectValue placeholder="Select Location" />
+                      <SelectValue placeholder="Select Location">
+                        {(() => {
+                          const lid = newRequest.locationId || (locations.filter(l => l.id !== 'all')[0]?.id || '');
+                          return locations.find(l => l.id === lid)?.name || 'Select Location';
+                        })()}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       {locations.filter(l => l.id !== 'all').map(loc => (
@@ -3687,11 +3710,11 @@ export const Attendance: React.FC = () => {
                       </span>
                     </label>
                     {newRequest.maxPreShiftStart ? (
-                      <span className="text-[10px] font-bold text-[#1A2B4B] bg-[#1A2B4B]/10 px-2 py-0.5 rounded-full">
+                      <span className="text-[10px] font-bold text-[#1A2B4B] bg-[#1A2B4B]/10 px-2 py-0.5 rounded-sm">
                         Eligible: {newRequest.maxPreShiftStart} - {newRequest.maxPreShiftEnd}
                       </span>
                     ) : (
-                      <span className="text-[10px] font-semibold text-slate-400 bg-slate-100 px-2 py-0.5 rounded-full">
+                      <span className="text-[10px] font-semibold text-slate-400 bg-slate-100 px-2 py-0.5 rounded-sm">
                         Not Applicable
                       </span>
                     )}
@@ -3748,11 +3771,11 @@ export const Attendance: React.FC = () => {
                       </span>
                     </label>
                     {newRequest.maxPostShiftStart ? (
-                      <span className="text-[10px] font-bold text-[#1A2B4B] bg-[#1A2B4B]/10 px-2 py-0.5 rounded-full">
+                      <span className="text-[10px] font-bold text-[#1A2B4B] bg-[#1A2B4B]/10 px-2 py-0.5 rounded-sm">
                         Eligible: {newRequest.maxPostShiftStart} - {newRequest.maxPostShiftEnd}
                       </span>
                     ) : (
-                      <span className="text-[10px] font-semibold text-slate-400 bg-slate-100 px-2 py-0.5 rounded-full">
+                      <span className="text-[10px] font-semibold text-slate-400 bg-slate-100 px-2 py-0.5 rounded-sm">
                         Not Applicable
                       </span>
                     )}

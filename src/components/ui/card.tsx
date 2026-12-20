@@ -12,7 +12,7 @@ function Card({
       data-slot="card"
       data-size={size}
       className={cn(
-        "group/card flex flex-col gap-3.5 overflow-hidden rounded-xl bg-[#E6ECF5] text-slate-800 neu-flat py-4 data-[size=sm]:py-3 border-0 has-data-[slot=card-footer]:pb-0 has-[>img:first-child]:pt-0 data-[size=sm]:gap-2.5",
+        "group/card flex flex-col gap-3.5 overflow-hidden rounded-lg bg-[#E6ECF5] text-slate-800 neu-flat py-4 data-[size=sm]:py-3 border-0 has-data-[slot=card-footer]:pb-0 has-[>img:first-child]:pt-0 data-[size=sm]:gap-2.5",
         className
       )}
       {...props}
@@ -84,7 +84,7 @@ function CardFooter({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="card-footer"
       className={cn(
-        "flex items-center rounded-b-xl border-t border-[#D1D9E6]/60 bg-transparent p-4 sm:p-5 group-data-[size=sm]/card:p-3.5",
+        "flex items-center rounded-b-lg border-t border-[#D1D9E6]/60 bg-transparent p-4 sm:p-5 group-data-[size=sm]/card:p-3.5",
         className
       )}
       {...props}

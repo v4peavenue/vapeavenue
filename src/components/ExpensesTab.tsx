@@ -346,7 +346,9 @@ export const ExpensesTab: React.FC<ExpensesTabProps> = ({
                     onValueChange={setExpenseCategory}
                   >
                     <SelectTrigger id="expense-category" className="h-10 bg-slate-50 border-slate-200 text-xs">
-                      <SelectValue />
+                      <SelectValue placeholder="Select category">
+                        {expenseCategory === 'General' ? 'General / Others' : (expenseCategory || 'Select category')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="Supplies">Supplies</SelectItem>

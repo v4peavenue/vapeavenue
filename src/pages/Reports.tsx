@@ -2191,7 +2191,7 @@ export const Reports: React.FC = () => {
       </TableCell>
       <TableCell className="text-center">
         <span className={cn(
-          "inline-flex items-center justify-center px-2 py-0.5 rounded-full text-xs font-bold font-mono",
+          "inline-flex items-center justify-center px-2 py-0.5 rounded-sm text-xs font-bold font-mono",
           ev.quantityChange > 0 ? "bg-emerald-100 text-emerald-800" :
           ev.quantityChange < 0 ? "bg-rose-100 text-rose-800" : "bg-slate-100 text-slate-700"
         )}>
@@ -2225,7 +2225,7 @@ export const Reports: React.FC = () => {
       </TableCell>
       <TableCell className="text-center">
         <span className={cn(
-          "font-mono text-xs font-bold px-2 py-0.5 rounded-full",
+          "font-mono text-xs font-bold px-2 py-0.5 rounded-sm",
           item.netChange > 0 ? "bg-emerald-50 text-emerald-700" :
           item.netChange < 0 ? "bg-rose-50 text-rose-700" : "bg-slate-100 text-slate-600"
         )}>
@@ -2613,7 +2613,7 @@ export const Reports: React.FC = () => {
               <ShieldCheck className="w-8 h-8 text-emerald-600" />
             </div>
             <div className="space-y-2">
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-100/80 text-emerald-800 border border-emerald-300 text-xs font-bold uppercase tracking-wider">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-sm bg-emerald-100/80 text-emerald-800 border border-emerald-300 text-xs font-bold uppercase tracking-wider">
                 <Calculator className="w-3.5 h-3.5 text-emerald-700" />
                 <span>On-Demand Query Active</span>
               </div>
@@ -3930,7 +3930,7 @@ export const Reports: React.FC = () => {
                     setCurrentPage(1);
                   }}>
                     <SelectTrigger className="h-7 w-[68px] text-xs bg-white border-slate-200">
-                      <SelectValue />
+                      <SelectValue>{pageSize}</SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="10">10</SelectItem>

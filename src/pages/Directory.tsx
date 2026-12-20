@@ -2111,7 +2111,9 @@ export const Directory: React.FC = () => {
                 onValueChange={(v) => setEditingLoyaltyCard(prev => prev ? { ...prev, status: v as 'active' | 'inactive' } : null)}
               >
                 <SelectTrigger>
-                  <SelectValue />
+                  <SelectValue placeholder="Select status">
+                    {(editingLoyaltyCard?.status || 'active') === 'inactive' ? 'Inactive' : 'Active'}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="active">Active</SelectItem>

@@ -1222,7 +1222,7 @@ export const POS: React.FC = () => {
           <ShoppingCart className="w-4 h-4" />
           Cart ({cart.reduce((sum, i) => sum + i.quantity, 0)})
           {cart.length > 0 && (
-            <span className="absolute -top-1 -right-1 bg-rose-500 text-white font-black text-[9px] h-4 min-w-[16px] px-1 rounded-full flex items-center justify-center border-2 border-white animate-bounce animate-duration-1000">
+            <span className="absolute -top-1 -right-1 bg-rose-500 text-white font-black text-[9px] h-4 min-w-[16px] px-1 rounded-sm flex items-center justify-center border-2 border-white animate-bounce animate-duration-1000">
               {cart.reduce((sum, i) => sum + i.quantity, 0)}
             </span>
           )}
@@ -1332,7 +1332,11 @@ export const POS: React.FC = () => {
           <div className="sm:hidden w-full">
             <Select value={selectedCategory} onValueChange={(val) => handleCategoryChange(val)}>
               <SelectTrigger className="w-full bg-white h-9 text-xs font-bold border-slate-200 shadow-xs rounded-xl text-[#1A2B4B]">
-                <SelectValue placeholder="All Categories" />
+                <SelectValue placeholder="All Categories">
+                  {selectedCategory === 'all' || !selectedCategory
+                    ? `All Categories (${filteredProducts.length})`
+                    : `${selectedCategory} (${categoryCounts[selectedCategory] || 0})`}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent className="bg-white border-slate-200 text-[#1A2B4B]">
                 <SelectItem value="all" className="font-bold">All Categories ({filteredProducts.length})</SelectItem>
@@ -2251,7 +2255,7 @@ export const POS: React.FC = () => {
                                 type="button"
                                 onClick={() => setPaymentMethod(opt.id)}
                                 className={cn(
-                                  "px-3 py-1.5 rounded-full text-[10px] font-bold transition-all border flex items-center gap-1.5",
+                                  "px-3 py-1.5 rounded-md text-[10px] font-bold transition-all border flex items-center gap-1.5",
                                   paymentMethod === opt.id 
                                     ? "bg-[#1A2B4B] text-white border-[#1A2B4B] shadow-md" 
                                     : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
@@ -2266,7 +2270,7 @@ export const POS: React.FC = () => {
                               type="button"
                               onClick={() => setPaymentMethod(activeCategory)}
                               className={cn(
-                                "px-3 py-1.5 rounded-full text-[10px] font-bold transition-all border flex items-center gap-1.5",
+                                "px-3 py-1.5 rounded-md text-[10px] font-bold transition-all border flex items-center gap-1.5",
                                 paymentMethod === activeCategory 
                                   ? "bg-[#1A2B4B] text-white border-[#1A2B4B] shadow-md" 
                                   : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
@@ -2515,7 +2519,15 @@ export const POS: React.FC = () => {
                 onValueChange={setSelectedApproverId}
               >
                 <SelectTrigger className="bg-slate-50 border-slate-200 rounded-xl h-11 text-xs">
-                  <SelectValue placeholder="Select Administrator or Manager" />
+                  <SelectValue placeholder="Select Administrator or Manager">
+                    {(() => {
+                      if (!selectedApproverId) return 'Select Administrator or Manager';
+                      if (selectedApproverId === 'current') return `Approve as Current Session (${profile?.name || 'User'})`;
+                      if (selectedApproverId === 'system') return 'System Administrator (Default)';
+                      const approver = allUsers.find(u => u.id === selectedApproverId);
+                      return approver ? `${approver.name} (${approver.role?.toUpperCase()})` : 'Select Administrator or Manager';
+                    })()}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {(profile?.role === 'admin' || profile?.role === 'manager') && (

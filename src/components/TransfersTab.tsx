@@ -80,6 +80,13 @@ const toSafeDate = (ts: any): Date | null => {
   return isNaN(d.getTime()) ? null : d;
 };
 
+const getMillis = (ts: any): number => {
+  if (!ts) return 0;
+  if (typeof ts.toMillis === 'function') return ts.toMillis();
+  const d = toSafeDate(ts);
+  return d ? d.getTime() : 0;
+};
+
 export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
   const { settings } = useSettings();
   const { user, profile, isAdmin } = useAuth();
@@ -140,12 +147,14 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
     const startTs = Timestamp.fromDate(new Date(`${activeRange.startDate}T00:00:00.000`));
     const endTs = Timestamp.fromDate(new Date(`${activeRange.endDate}T23:59:59.999`));
 
+    const startMs = startTs.toMillis();
+    const endMs = endTs.toMillis();
+
     const startFallbackListener = () => {
+      // Single-field equality query requires no composite index and pulls ONLY transfers
       const fallbackQuery = query(
         collection(db, 'financialTransactions'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs),
-        orderBy('timestamp', 'desc'),
+        where('type', '==', 'transfer'),
         limit(SAFETY_CAP)
       );
 
@@ -156,7 +165,11 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
           setHitSafetyCap(snapshot.docs.length >= SAFETY_CAP);
           const list = snapshot.docs
             .map((d) => ({ id: d.id, ...d.data() } as Transaction))
-            .filter((t) => t.type === 'transfer');
+            .filter((t) => {
+              const ms = getMillis(t.timestamp);
+              return ms >= startMs && ms <= endMs;
+            })
+            .sort((a, b) => getMillis(b.timestamp) - getMillis(a.timestamp));
           setTransfers(list);
           setLoading(false);
           setFetchError(null);
@@ -233,8 +246,7 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
 
       const fallbackCountQuery = query(
         collection(db, 'financialTransactions'),
-        where('timestamp', '>=', startTs),
-        where('timestamp', '<=', endTs)
+        where('type', '==', 'transfer')
       );
       const snap = await getCountFromServer(fallbackCountQuery);
       return snap.data().count || 0;
@@ -574,7 +586,7 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
         <div className="flex items-center gap-2.5 p-3 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
           <span>
-            Showing the most recent <strong>{SAFETY_CAP.toLocaleString()}</strong> records in this range. Narrow the date window to inspect older entries.
+            Showing the most recent <strong>{SAFETY_CAP.toLocaleString()}</strong> transfer records in this range. Narrow the date window to inspect older transfers.
           </span>
         </div>
       )}

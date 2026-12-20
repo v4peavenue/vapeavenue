@@ -330,7 +330,7 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
               Return or Replacement
             </DialogTitle>
             {hasDraft && lastSaved && (
-              <span className="text-[10px] text-emerald-600 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center gap-1 font-medium">
+              <span className="text-[10px] text-emerald-600 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-sm flex items-center gap-1 font-medium">
                 <Save className="w-3 h-3 text-emerald-600" /> Draft Saved
               </span>
             )}
@@ -451,7 +451,15 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
                 disabled={!Object.values(selectedItems).some((i: any) => i.type === 'return')}
               >
                 <SelectTrigger id="refund-acc" className="h-9 text-xs bg-slate-50 border-slate-200">
-                  <SelectValue placeholder="Select financial account" />
+                  <SelectValue placeholder="Select financial account">
+                    {refundAccountId
+                      ? (() => {
+                          const acc = accounts.find(a => a.id === refundAccountId);
+                          if (!acc) return 'Select financial account';
+                          return `${acc.name}${isAdmin ? ` (Balance: ₱${(acc.balance ?? 0).toFixed(2)})` : ''}`;
+                        })()
+                      : 'Select financial account'}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {accounts.filter(acc => acc.active !== false).map(acc => (

@@ -172,12 +172,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               <span className="text-[9px] font-bold text-white/70 uppercase tracking-wider">Local Repository</span>
             </div>
             {isOnline ? (
-              <Badge variant="outline" className="h-4 bg-emerald-500/25 text-emerald-400 border-emerald-500/20 text-[8px] font-black px-1.5 rounded-full flex items-center gap-1">
+              <Badge variant="outline" className="h-4 bg-emerald-500/25 text-emerald-400 border-emerald-500/20 text-[8px] font-black px-1.5 rounded-sm flex items-center gap-1">
                 <Wifi className="w-2 h-2" />
                 SYNCED
               </Badge>
             ) : (
-              <Badge variant="outline" className="h-4 bg-amber-500/25 text-amber-400 border-amber-500/20 text-[8px] font-black px-1.5 rounded-full flex items-center gap-1">
+              <Badge variant="outline" className="h-4 bg-amber-500/25 text-amber-400 border-amber-500/20 text-[8px] font-black px-1.5 rounded-sm flex items-center gap-1">
                 <WifiOff className="w-2 h-2" />
                 OFFLINE
               </Badge>
@@ -220,12 +220,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 </div>
                 <span className="font-semibold text-xs">{displayName}</span>
                 {showPendingBadge && (
-                  <span className="ml-auto inline-flex items-center justify-center px-1.5 py-0.5 text-[9px] font-black leading-none text-white bg-rose-500 rounded-full animate-pulse shadow-sm">
+                  <span className="ml-auto inline-flex items-center justify-center px-1.5 py-0.5 text-[9px] font-black leading-none text-white bg-rose-500 rounded-sm animate-pulse shadow-sm">
                     {pendingCount}
                   </span>
                 )}
                 {showPendingRequestBadge && (
-                  <span className="ml-auto inline-flex items-center justify-center px-1.5 py-0.5 text-[9px] font-black leading-none text-white bg-rose-500 rounded-full animate-pulse shadow-sm">
+                  <span className="ml-auto inline-flex items-center justify-center px-1.5 py-0.5 text-[9px] font-black leading-none text-white bg-rose-500 rounded-sm animate-pulse shadow-sm">
                     {pendingRequestsCount}
                   </span>
                 )}
@@ -303,7 +303,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               </div>
 
               {/* Center: Inset Navigation Tray on Tablet & Desktop */}
-              <div className="hidden md:flex items-center neu-inset rounded-full p-1 md:p-1.5 gap-0.5 md:gap-1 xl:gap-1.5 overflow-x-auto custom-scrollbar max-w-[58vw] lg:max-w-none">
+              <div className="hidden md:flex items-center neu-inset rounded-lg p-1 md:p-1.5 gap-0.5 md:gap-1 xl:gap-1.5 overflow-x-auto custom-scrollbar max-w-[58vw] lg:max-w-none">
                 {navItems
                   .filter(item => {
                     const currentRole = isAdmin ? 'admin' : (profile?.role || 'staff');
@@ -324,7 +324,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                         key={item.path}
                         to={item.path}
                         className={cn(
-                          "flex items-center gap-1 md:gap-1.5 px-2.5 md:px-3 lg:px-3.5 py-1 md:py-1.5 rounded-full text-[11px] md:text-xs font-bold transition-all whitespace-nowrap relative shrink-0",
+                          "flex items-center gap-1 md:gap-1.5 px-2.5 md:px-3 lg:px-3.5 py-1 md:py-1.5 rounded-md text-[11px] md:text-xs font-bold transition-all whitespace-nowrap relative shrink-0",
                           isActive 
                             ? "bg-white text-emerald-700 shadow-sm border border-emerald-300 font-black" 
                             : "text-slate-600 hover:text-slate-900 hover:bg-white/40"
@@ -337,12 +337,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                           <span className="w-2 h-2 bg-rose-500 rounded-full animate-pulse ml-0.5" />
                         )}
                         {showPendingBadge && (
-                          <span className="px-1.5 py-0.5 text-[9px] font-black bg-rose-500 text-white rounded-full shadow-xs">
+                          <span className="px-1.5 py-0.5 text-[9px] font-black bg-rose-500 text-white rounded-sm shadow-xs">
                             {pendingCount}
                           </span>
                         )}
                         {showPendingRequestBadge && (
-                          <span className="px-1.5 py-0.5 text-[9px] font-black bg-rose-500 text-white rounded-full shadow-xs">
+                          <span className="px-1.5 py-0.5 text-[9px] font-black bg-rose-500 text-white rounded-sm shadow-xs">
                             {pendingRequestsCount}
                           </span>
                         )}

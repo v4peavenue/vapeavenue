@@ -235,7 +235,7 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
                       <span className={cn("truncate", isSelected && "text-indigo-950 font-bold")}>{opt.label}</span>
                       {opt.badge && (
                         <span className={cn(
-                          "text-[9px] px-1.5 py-0.2 rounded-full font-bold uppercase shrink-0 bg-slate-100 text-slate-600",
+                          "text-[9px] px-1.5 py-0.2 rounded-sm font-bold uppercase shrink-0 bg-slate-100 text-slate-600",
                           opt.badgeClassName
                         )}>
                           {opt.badge}

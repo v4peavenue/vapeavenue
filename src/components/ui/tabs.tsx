@@ -24,7 +24,7 @@ function Tabs({
 }
 
 const tabsListVariants = cva(
-  "group/tabs-list inline-flex max-w-full overflow-x-auto custom-scrollbar items-center neu-inset rounded-lg p-1 bg-[#E6ECF5] text-slate-600 gap-1 shrink-0 border-0",
+  "group/tabs-list inline-flex max-w-full overflow-x-auto custom-scrollbar items-center neu-inset rounded-md p-1 bg-[#E6ECF5] text-slate-600 gap-1 shrink-0 border-0",
   {
     variants: {
       variant: {
@@ -58,7 +58,7 @@ function TabsTrigger({ className, ...props }: TabsPrimitive.Tab.Props) {
     <TabsPrimitive.Tab
       data-slot="tabs-trigger"
       className={cn(
-        "relative inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1 text-xs sm:text-sm font-bold whitespace-nowrap text-slate-600 transition-all cursor-pointer select-none hover:text-blue-600 disabled:pointer-events-none disabled:opacity-50",
+        "relative inline-flex items-center justify-center gap-1.5 rounded-sm px-3 py-1 text-xs sm:text-sm font-bold whitespace-nowrap text-slate-600 transition-all cursor-pointer select-none hover:text-blue-600 disabled:pointer-events-none disabled:opacity-50",
         "data-active:neu-btn data-active:text-blue-600 data-active:font-black",
         className
       )}
