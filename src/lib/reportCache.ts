@@ -423,3 +423,200 @@ export async function clearAllReportCaches(): Promise<void> {
     }
   });
 }
+
+function toLocalDateStr(ts: any): string {
+  let d: Date;
+  if (!ts) {
+    d = new Date();
+  } else if (typeof ts.toDate === 'function') {
+    d = ts.toDate();
+  } else if (typeof ts.seconds === 'number') {
+    d = new Date(ts.seconds * 1000);
+  } else if (ts instanceof Date) {
+    d = ts;
+  } else {
+    d = new Date(ts);
+  }
+  if (isNaN(d.getTime())) d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+async function getReportEntries<T = any>(reportId: ReportCacheId): Promise<CachedReportEntry<T>[]> {
+  const db = await openCacheDb();
+  if (!db) {
+    const out: CachedReportEntry<T>[] = [];
+    for (const entry of memoryEntries.values()) {
+      if (entry.reportId === reportId) {
+        out.push({ ...entry, payload: decodeValue(entry.payload) as T });
+      }
+    }
+    return out;
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_ENTRIES, 'readonly');
+      const index = tx.objectStore(STORE_ENTRIES).index('reportId');
+      const req = index.getAll(reportId);
+      req.onsuccess = () => {
+        const rows = (req.result || []) as CachedReportEntry<any>[];
+        resolve(rows.map((r) => ({ ...r, payload: decodeValue(r.payload) as T })));
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+async function putCacheEntryOnly<T = any>(entry: CachedReportEntry<T>): Promise<void> {
+  const encodedEntry: CachedReportEntry<any> = {
+    ...entry,
+    payload: encodeValue(entry.payload),
+  };
+  memoryEntries.set(entry.cacheKey, encodedEntry);
+
+  const db = await openCacheDb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_ENTRIES, 'readwrite');
+      tx.objectStore(STORE_ENTRIES).put(encodedEntry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+interface SalesHistoryCacheShape {
+  sales?: any[];
+  returnTransactions?: any[];
+  rawFinancialTransactions?: any[];
+}
+
+/**
+ * Prepends a newly created POS sale (and optional financialTransaction docs) into every
+ * matching cached `sales-history` entry whose date range and branch scope cover it.
+ * Costs 0 Firestore reads and preserves `lastActiveSelection`.
+ */
+export async function appendSaleToSalesHistoryCache(
+  sale: any,
+  transactions: any[] = []
+): Promise<number> {
+  if (!sale?.id) return 0;
+  try {
+    const entries = await getReportEntries<SalesHistoryCacheShape>('sales-history');
+    if (entries.length === 0) return 0;
+
+    const saleDateStr = toLocalDateStr(sale.timestamp);
+    const saleLoc = sale.locationId || '';
+    const nowIso = new Date().toISOString();
+    let patchedCount = 0;
+
+    for (const entry of entries) {
+      if (saleDateStr < entry.startDate || saleDateStr > entry.endDate) continue;
+      if (entry.locationId !== 'all' && entry.locationId !== saleLoc) continue;
+
+      const prevSales = Array.isArray(entry.payload?.sales) ? entry.payload.sales : [];
+      const prevReturns = Array.isArray(entry.payload?.returnTransactions)
+        ? entry.payload.returnTransactions
+        : [];
+      const prevTrans = Array.isArray(entry.payload?.rawFinancialTransactions)
+        ? entry.payload.rawFinancialTransactions
+        : [];
+
+      const nextSales = [sale, ...prevSales.filter((s: any) => s?.id !== sale.id)];
+      let nextTrans = prevTrans;
+
+      if (entry.subKey === 'ledger' && transactions.length > 0) {
+        const incomingIds = new Set(transactions.map((t: any) => t?.id).filter(Boolean));
+        nextTrans = [...transactions, ...prevTrans.filter((t: any) => !incomingIds.has(t?.id))];
+      }
+
+      const nextPayload: SalesHistoryCacheShape = {
+        sales: nextSales,
+        returnTransactions: prevReturns,
+        rawFinancialTransactions: nextTrans,
+      };
+
+      await putCacheEntryOnly<SalesHistoryCacheShape>({
+        ...entry,
+        savedAt: nowIso,
+        recordCount: nextSales.length + prevReturns.length + nextTrans.length,
+        payload: nextPayload,
+      });
+      patchedCount += 1;
+    }
+
+    return patchedCount;
+  } catch (err) {
+    console.warn('reportCache: appendSaleToSalesHistoryCache failed:', err);
+    return 0;
+  }
+}
+
+/**
+ * Updates an existing sale across cached `sales-history` entries (e.g., Mark Paid, Approve, Void)
+ * and optionally prepends new financialTransaction docs into matching `ledger` entries.
+ */
+export async function updateSaleInSalesHistoryCache(
+  saleId: string,
+  salePatch: Record<string, any>,
+  newTransactions: any[] = [],
+  saleLocationId?: string | null
+): Promise<void> {
+  if (!saleId) return;
+  try {
+    const entries = await getReportEntries<SalesHistoryCacheShape>('sales-history');
+    if (entries.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    for (const entry of entries) {
+      const prevSales = Array.isArray(entry.payload?.sales) ? entry.payload.sales : [];
+      const prevReturns = Array.isArray(entry.payload?.returnTransactions)
+        ? entry.payload.returnTransactions
+        : [];
+      const prevTrans = Array.isArray(entry.payload?.rawFinancialTransactions)
+        ? entry.payload.rawFinancialTransactions
+        : [];
+
+      const hasSale = prevSales.some((s: any) => s?.id === saleId);
+      const canAddLedgerTx =
+        entry.subKey === 'ledger' &&
+        newTransactions.length > 0 &&
+        (entry.locationId === 'all' || !saleLocationId || entry.locationId === saleLocationId);
+
+      if (!hasSale && !canAddLedgerTx) continue;
+
+      const nextSales = hasSale
+        ? prevSales.map((s: any) => (s?.id === saleId ? { ...s, ...salePatch } : s))
+        : prevSales;
+
+      let nextTrans = prevTrans;
+      if (canAddLedgerTx) {
+        const incomingIds = new Set(newTransactions.map((t: any) => t?.id).filter(Boolean));
+        nextTrans = [...newTransactions, ...prevTrans.filter((t: any) => !incomingIds.has(t?.id))];
+      }
+
+      await putCacheEntryOnly<SalesHistoryCacheShape>({
+        ...entry,
+        savedAt: nowIso,
+        recordCount: nextSales.length + prevReturns.length + nextTrans.length,
+        payload: {
+          sales: nextSales,
+          returnTransactions: prevReturns,
+          rawFinancialTransactions: nextTrans,
+        },
+      });
+    }
+  } catch (err) {
+    console.warn('reportCache: updateSaleInSalesHistoryCache failed:', err);
+  }
+}

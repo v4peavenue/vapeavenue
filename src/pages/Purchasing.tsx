@@ -291,8 +291,9 @@ export const Purchasing: React.FC = () => {
   useEffect(() => {
     if (!profile) return;
 
+    const roleLower = (profile.role || '').toLowerCase().trim();
     const isAuthorized = isManager || isAdmin || 
-                         ['admin', 'manager'].includes(profile.role) || 
+                         ['admin', 'manager'].includes(roleLower) || 
                          ['vanhuxley24@gmail.com', 'v4peavenue@gmail.com'].includes(user?.email?.toLowerCase() || '');
 
     if (!isAuthorized) {
@@ -300,8 +301,29 @@ export const Purchasing: React.FC = () => {
       return;
     }
 
+    let active = true;
     let unsubscribe = () => {};
     if (poCacheInit && !appliedDateRange) {
+      const attachFallback = () => {
+        if (!active) return;
+        const fallbackQ = query(
+          collection(db, 'purchaseOrders'),
+          orderBy('createdAt', 'desc'),
+          limit(200)
+        );
+        unsubscribe = onSnapshot(fallbackQ, (snapshot) => {
+          let orders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as PurchaseOrder));
+          if (effectiveLocationId) {
+            orders = orders.filter(po => po.locationId === effectiveLocationId);
+          }
+          setPos(orders);
+          setLoading(false);
+        }, (err) => {
+          console.warn("Purchasing: Fallback error listening to purchaseOrders:", err);
+          setLoading(false);
+        });
+      };
+
       const q = effectiveLocationId
         ? query(
             collection(db, 'purchaseOrders'),
@@ -322,9 +344,14 @@ export const Purchasing: React.FC = () => {
         }
         setPos(orders);
         setLoading(false);
-      }, (error) => {
+      }, (error: any) => {
         console.warn("Purchasing: Error listening to purchaseOrders:", error);
-        setLoading(false);
+        if (effectiveLocationId && error?.code !== 'resource-exhausted' && error?.code !== 'permission-denied') {
+          unsubscribe();
+          attachFallback();
+        } else {
+          setLoading(false);
+        }
       });
     }
 
@@ -359,6 +386,7 @@ export const Purchasing: React.FC = () => {
     });
 
     return () => {
+      active = false;
       unsubscribe();
       unsubProducts();
       unsubLocations();

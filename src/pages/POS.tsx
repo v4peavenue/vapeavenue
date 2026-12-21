@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { calculateLoyaltyDiscount, processCustomerLoyaltyCheckout } from '@/lib/loyalty';
 import { executeSaleWithAuthoritativeInventory } from '@/lib/inventory';
+import { appendSaleToSalesHistoryCache } from '@/lib/reportCache';
 
 import { collection, onSnapshot, query, orderBy, addDoc, Timestamp, doc, updateDoc, increment, setDoc, writeBatch, limit, where, getDocs } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
@@ -1110,7 +1111,7 @@ export const POS: React.FC = () => {
       setLastSaleId(saleRef.id);
 
       // Perform ATOMIC authoritative transaction for sale creation, exact stock deduction, accounts, and financial transactions
-      await executeSaleWithAuthoritativeInventory({
+      const saleResult = await executeSaleWithAuthoritativeInventory({
         saleRef,
         saleData,
         cart,
@@ -1124,6 +1125,14 @@ export const POS: React.FC = () => {
         profile,
         accounts
       });
+
+      // Immediately patch any matching cached Sales History entries (0 extra Firestore reads)
+      if (saleResult?.finalizedSale) {
+        appendSaleToSalesHistoryCache(
+          saleResult.finalizedSale,
+          saleResult.createdTransactions || []
+        ).catch(() => {});
+      }
 
       // 3. Update customer loyalty purchase count and check for card expiration/consumption
       if (finalCustomerId && finalCustomerId !== 'walk-in' && finalCustomerId !== 'new') {

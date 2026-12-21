@@ -184,11 +184,18 @@ export const DateRangeQueryGuardrail: React.FC<DateRangeQueryGuardrailProps> = (
       const count = await calculateDocCount(sDate, eDate);
       setExactReadCount(count);
       setShowModal(true);
-    } catch (error) {
-      console.warn('Error estimating document reads, allowing direct query fallback:', error);
-      toast.info('Read count estimation bypassed. You can confirm to execute the date range query directly.');
-      setExactReadCount(null);
-      setShowModal(true);
+    } catch (error: any) {
+      const msg = String(error?.message || '').toLowerCase();
+      if (error?.code === 'resource-exhausted' || msg.includes('quota')) {
+        toast.error('Firestore daily quota limit reached. Quota resets at midnight Pacific.');
+        setExactReadCount(null);
+        setShowModal(false);
+      } else {
+        console.warn('Error estimating document reads, allowing direct query fallback:', error);
+        toast.info('Read count estimation bypassed. You can confirm to execute the date range query directly.');
+        setExactReadCount(null);
+        setShowModal(true);
+      }
     } finally {
       setIsCalculating(false);
     }

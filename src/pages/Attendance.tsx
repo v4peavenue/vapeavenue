@@ -622,6 +622,8 @@ export const Attendance: React.FC = () => {
         });
       }
       setRequests(docs);
+    }, (error) => {
+      console.warn("Attendance: Error listening to attendanceRequests:", error);
     });
 
     // Listen to today's personal attendance

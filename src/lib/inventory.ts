@@ -13,6 +13,8 @@ import { logAction } from './audit';
 export interface AuthoritativeInventoryResult {
   success: boolean;
   saleId: string;
+  finalizedSale?: any;
+  createdTransactions?: any[];
   itemDeductions: {
     productId: string;
     productName: string;
@@ -177,6 +179,7 @@ export async function executeSaleWithAuthoritativeInventory(params: {
     transaction.set(saleRef, finalizedSaleData);
 
     // 5. Update financial accounts & create transaction records if not pending
+    const createdTransactions: any[] = [];
     if (!isPending && !isPromoPending && !isTotalPending) {
       for (const split of resolvedSplits) {
         if (!split.methodId) continue;
@@ -191,9 +194,9 @@ export async function executeSaleWithAuthoritativeInventory(params: {
         });
 
         const finRef = doc(collection(db, 'financialTransactions'));
-        transaction.set(finRef, {
+        const finPayload = {
           amount: split.amount,
-          type: 'income',
+          type: 'income' as const,
           accountId: split.methodId,
           accountName: split.methodName,
           locationId: checkoutLocationId || null,
@@ -208,13 +211,17 @@ export async function executeSaleWithAuthoritativeInventory(params: {
           createdBy: profile?.id || 'anonymous',
           createdByName: profile?.name || 'Staff',
           accountBalance: newBalance
-        });
+        };
+        transaction.set(finRef, finPayload);
+        createdTransactions.push({ id: finRef.id, ...finPayload });
       }
     }
 
     return {
       success: true,
       saleId: saleRef.id,
+      finalizedSale: { id: saleRef.id, ...finalizedSaleData },
+      createdTransactions,
       itemDeductions: productUpdates.map(u => ({
         productId: u.productId,
         productName: u.name,

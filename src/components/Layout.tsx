@@ -62,10 +62,11 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   React.useEffect(() => {
     if (!profile) return;
     
-    const canViewSales = isAdmin || isManager || ['admin', 'manager', 'staff'].includes(profile.role);
+    const roleLower = (profile.role || '').toLowerCase().trim();
+    const canViewSales = isAdmin || isManager || ['admin', 'manager', 'staff'].includes(roleLower);
     if (!canViewSales) return;
 
-    const q = query(collection(db, 'sales'), where('status', '==', 'pending'));
+    const q = query(collection(db, 'sales'), where('status', 'in', ['pending', 'pending_total_approval', 'pending_promo_approval']));
     const qPromo = query(collection(db, 'sales'), where('status', '==', 'pending_promo_approval'));
     
     const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -189,7 +190,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       <nav className="flex-1 px-3 space-y-0.5 mt-1 overflow-y-auto custom-scrollbar">
         {navItems
           .filter(item => {
-            const currentRole = isAdmin ? 'admin' : (profile?.role || 'staff');
+            const currentRole = isAdmin ? 'admin' : ((profile?.role || 'staff').toLowerCase().trim());
             return item.roles.includes(currentRole as any) || 
                    (isManager && item.roles.includes('manager')) ||
                    (isAdmin && item.roles.includes('admin'));

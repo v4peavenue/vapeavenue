@@ -293,8 +293,12 @@ export const TransactionLedgerTab: React.FC<TransactionLedgerTabProps> = ({ acco
           fetchedLogs = snap.docs
             .map((d) => ({ id: d.id, ...d.data() } as AuditLog))
             .filter((log) => FINANCE_AUDIT_KEYWORDS.includes(log.action));
-        } catch (fallbackErr) {
+        } catch (fallbackErr: any) {
           console.warn('TransactionLedgerTab: Error loading finance audit_logs (fallback):', fallbackErr);
+          const msg = String(fallbackErr?.message || '').toLowerCase();
+          if (fallbackErr?.code === 'resource-exhausted' || msg.includes('quota')) {
+            throw fallbackErr;
+          }
           fetchedLogs = [];
         }
       }
@@ -333,9 +337,14 @@ export const TransactionLedgerTab: React.FC<TransactionLedgerTabProps> = ({ acco
         recordCount: saved.recordCount,
         hitSafetyCap: saved.hitSafetyCap,
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error('TransactionLedgerTab: Error loading ledger:', err);
-      setFetchError('Failed to load ledger data. Please check your connection and try again.');
+      const msg = String(err?.message || '').toLowerCase();
+      if (err?.code === 'resource-exhausted' || msg.includes('quota')) {
+        setFetchError('Firestore daily quota limit has been reached. Quota resets at midnight Pacific.');
+      } else {
+        setFetchError('Failed to load ledger data. Please check your connection and try again.');
+      }
     } finally {
       setLoadingTx(false);
       setLoadingLogs(false);
@@ -460,74 +469,80 @@ export const TransactionLedgerTab: React.FC<TransactionLedgerTabProps> = ({ acco
 
   // Scoped exact read-cost estimator for DateRangeQueryGuardrail
   const calculateLedgerDocs = async (startStr: string, endStr: string): Promise<number> => {
-    try {
-      const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00.000`));
-      const endTs = Timestamp.fromDate(new Date(`${endStr}T23:59:59.999`));
+    const startTs = Timestamp.fromDate(new Date(`${startStr}T00:00:00.000`));
+    const endTs = Timestamp.fromDate(new Date(`${endStr}T23:59:59.999`));
 
-      const countTransactions = async (): Promise<number> => {
-        if (typeFilter === 'audit') return 0;
-        if (typeFilter === 'all') {
-          const snap = await getCountFromServer(
-            query(
-              collection(db, 'financialTransactions'),
-              where('timestamp', '>=', startTs),
-              where('timestamp', '<=', endTs)
-            )
-          ).catch(() => null);
-          return snap?.data().count || 0;
-        }
-        try {
-          const snap = await getCountFromServer(
-            query(
-              collection(db, 'financialTransactions'),
-              where('type', '==', typeFilter),
-              where('timestamp', '>=', startTs),
-              where('timestamp', '<=', endTs)
-            )
-          );
-          return snap.data().count || 0;
-        } catch {
-          const fallbackSnap = await getCountFromServer(
-            query(
-              collection(db, 'financialTransactions'),
-              where('timestamp', '>=', startTs),
-              where('timestamp', '<=', endTs)
-            )
-          ).catch(() => null);
-          return fallbackSnap?.data().count || 0;
-        }
-      };
+    const isQuotaOrAuthError = (err: any) => {
+      const msg = String(err?.message || '').toLowerCase();
+      return (
+        err?.code === 'resource-exhausted' ||
+        err?.code === 'permission-denied' ||
+        msg.includes('quota')
+      );
+    };
 
-      const countFinanceLogs = async (): Promise<number> => {
-        if (typeFilter !== 'all' && typeFilter !== 'audit') return 0;
-        try {
-          const snap = await getCountFromServer(
-            query(
-              collection(db, 'audit_logs'),
-              where('action', 'in', FINANCE_AUDIT_KEYWORDS),
-              where('timestamp', '>=', startTs),
-              where('timestamp', '<=', endTs)
-            )
-          );
-          return snap.data().count || 0;
-        } catch {
-          const fallbackSnap = await getCountFromServer(
-            query(
-              collection(db, 'audit_logs'),
-              where('timestamp', '>=', startTs),
-              where('timestamp', '<=', endTs)
-            )
-          ).catch(() => null);
-          return fallbackSnap?.data().count || 0;
-        }
-      };
+    const countTransactions = async (): Promise<number> => {
+      if (typeFilter === 'audit') return 0;
+      if (typeFilter === 'all') {
+        const snap = await getCountFromServer(
+          query(
+            collection(db, 'financialTransactions'),
+            where('timestamp', '>=', startTs),
+            where('timestamp', '<=', endTs)
+          )
+        );
+        return snap.data().count || 0;
+      }
+      try {
+        const snap = await getCountFromServer(
+          query(
+            collection(db, 'financialTransactions'),
+            where('type', '==', typeFilter),
+            where('timestamp', '>=', startTs),
+            where('timestamp', '<=', endTs)
+          )
+        );
+        return snap.data().count || 0;
+      } catch (err: any) {
+        if (isQuotaOrAuthError(err)) throw err;
+        const fallbackSnap = await getCountFromServer(
+          query(
+            collection(db, 'financialTransactions'),
+            where('timestamp', '>=', startTs),
+            where('timestamp', '<=', endTs)
+          )
+        );
+        return fallbackSnap.data().count || 0;
+      }
+    };
 
-      const [txCount, logsCount] = await Promise.all([countTransactions(), countFinanceLogs()]);
-      return txCount + logsCount;
-    } catch (err: any) {
-      console.warn('TransactionLedgerTab: calculateLedgerDocs failed:', err?.message);
-      return 0;
-    }
+    const countFinanceLogs = async (): Promise<number> => {
+      if (typeFilter !== 'all' && typeFilter !== 'audit') return 0;
+      try {
+        const snap = await getCountFromServer(
+          query(
+            collection(db, 'audit_logs'),
+            where('action', 'in', FINANCE_AUDIT_KEYWORDS),
+            where('timestamp', '>=', startTs),
+            where('timestamp', '<=', endTs)
+          )
+        );
+        return snap.data().count || 0;
+      } catch (err: any) {
+        if (isQuotaOrAuthError(err)) throw err;
+        const fallbackSnap = await getCountFromServer(
+          query(
+            collection(db, 'audit_logs'),
+            where('timestamp', '>=', startTs),
+            where('timestamp', '<=', endTs)
+          )
+        );
+        return fallbackSnap.data().count || 0;
+      }
+    };
+
+    const [txCount, logsCount] = await Promise.all([countTransactions(), countFinanceLogs()]);
+    return txCount + logsCount;
   };
 
   const handleResetToToday = async () => {

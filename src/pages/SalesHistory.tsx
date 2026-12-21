@@ -65,6 +65,7 @@ import {
   getLastCachedReport,
   setCachedReport,
   clearReportCache,
+  updateSaleInSalesHistoryCache,
 } from '@/lib/reportCache';
 import { 
   Table, 
@@ -135,6 +136,16 @@ export const SalesHistory: React.FC = () => {
     return new Date(0);
   };
 
+  const parseLocalDateBound = (dateStr: string, endOfDay = false): Date => {
+    const clean = dateStr.trim();
+    const d = new Date(`${clean}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}`);
+    if (!isNaN(d.getTime())) return d;
+    const fallback = new Date(clean);
+    if (endOfDay) fallback.setHours(23, 59, 59, 999);
+    else fallback.setHours(0, 0, 0, 0);
+    return fallback;
+  };
+
   const getTodayDateRange = () => {
     const todayStr = format(new Date(), 'yyyy-MM-dd');
     return { start: todayStr, end: todayStr };
@@ -159,7 +170,7 @@ export const SalesHistory: React.FC = () => {
   const [queryDateRange, setQueryDateRange] = useState<{ start: string; end: string } | null>(() => initialSalesCache?.queryDateRange || null);
   const [guardrailStartDate, setGuardrailStartDate] = useState<string>(() => initialSalesCache?.guardrailStartDate || format(new Date(), 'yyyy-MM-dd'));
   const [guardrailEndDate, setGuardrailEndDate] = useState<string>(() => initialSalesCache?.guardrailEndDate || format(new Date(), 'yyyy-MM-dd'));
-  const [paymentFilter, setPaymentFilter] = useState(() => initialSalesCache?.paymentFilter || 'cash');
+  const [paymentFilter, setPaymentFilter] = useState(() => initialSalesCache?.paymentFilter || 'all');
   const [isFilterDialogOpen, setIsFilterDialogOpen] = useState(false);
   const [isVoidDialogOpen, setIsVoidDialogOpen] = useState(false);
   const [voidAccountId, setVoidAccountId] = useState('');
@@ -212,6 +223,7 @@ export const SalesHistory: React.FC = () => {
   const [salesCacheInfo, setSalesCacheInfo] = useState<GuardrailCacheInfo | null>(null);
   const [salesCacheInit, setSalesCacheInit] = useState<boolean>(false);
   const [isLoadingSalesRange, setIsLoadingSalesRange] = useState<boolean>(false);
+  const [salesFetchError, setSalesFetchError] = useState<string | null>(null);
   const salesLocKey = effectiveLocationId || 'all';
 
   interface SalesHistoryCachePayload {
@@ -328,7 +340,7 @@ export const SalesHistory: React.FC = () => {
               )
             ).then((snap) => {
               let list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-              if (selectedLocationId !== 'all') list = list.filter((t: any) => t.locationId === selectedLocationId);
+              if (effectiveLocationId) list = list.filter((t: any) => t.locationId === effectiveLocationId);
               nextTrans = list;
             })
           : Promise.resolve(),
@@ -369,16 +381,23 @@ export const SalesHistory: React.FC = () => {
     }
   };
 
-  // Restore last cached sales history snapshot on mount (0 Firestore reads on refresh)
+  // Restore last cached sales history snapshot on mount ONLY when tab and branch match
   useEffect(() => {
     if (!profile || salesCacheInit) return;
     let active = true;
 
     (async () => {
-      const lastCached = await getLastCachedReport<SalesHistoryCachePayload>('sales-history');
+      const exactKey = buildReportCacheKey('sales-history', {
+        subKey: activeTab,
+        locationId: salesLocKey,
+        startDate: queryDateRange?.start || dateRange.start,
+        endDate: queryDateRange?.end || dateRange.end,
+      });
+      const exactCached = await getCachedReport<SalesHistoryCachePayload>(exactKey);
+      const lastCached = exactCached || await getLastCachedReport<SalesHistoryCachePayload>('sales-history');
       if (!active) return;
 
-      if (lastCached && lastCached.locationId === salesLocKey) {
+      if (lastCached && lastCached.locationId === salesLocKey && lastCached.subKey === activeTab) {
         setSales(lastCached.payload?.sales || []);
         setReturnTransactions(lastCached.payload?.returnTransactions || []);
         setRawFinancialTransactions(lastCached.payload?.rawFinancialTransactions || []);
@@ -388,6 +407,9 @@ export const SalesHistory: React.FC = () => {
         setGuardrailEndDate(lastCached.endDate);
         setSalesCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount });
         setLoading(false);
+      } else if (queryDateRange) {
+        // Clear stale sessionStorage queryDateRange so bounded live listener can load this tab cleanly
+        setQueryDateRange(null);
       }
       setSalesCacheInit(true);
     })();
@@ -478,7 +500,39 @@ export const SalesHistory: React.FC = () => {
   useEffect(() => {
     if (!profile || !salesCacheInit || queryDateRange) return;
     if (activeTab !== 'sales' && activeTab !== 'voids' && activeTab !== 'ledger') return;
-    const q = effectiveLocationId
+
+    let active = true;
+    let unsub = () => {};
+    setSalesFetchError(null);
+
+    const isFatalAccessOrQuota = (err: any) => {
+      const msg = String(err?.message || '').toLowerCase();
+      return err?.code === 'resource-exhausted' || err?.code === 'permission-denied' || msg.includes('quota');
+    };
+
+    const attachFallback = () => {
+      if (!active) return;
+      const fallbackQ = query(collection(db, 'sales'), orderBy('timestamp', 'desc'), limit(300));
+      unsub = onSnapshot(fallbackQ, (snapshot) => {
+        let salesList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale));
+        if (effectiveLocationId) {
+          salesList = salesList.filter(s => s.locationId === effectiveLocationId);
+        }
+        setSales(salesList);
+        setLoading(false);
+      }, (err: any) => {
+        console.warn("SalesHistory: Fallback error listening to sales:", err);
+        const msg = String(err?.message || '').toLowerCase();
+        setSalesFetchError(
+          err?.code === 'resource-exhausted' || msg.includes('quota')
+            ? 'Firestore daily quota limit reached. Quota resets at midnight Pacific.'
+            : 'Unable to load sales transactions right now.'
+        );
+        setLoading(false);
+      });
+    };
+
+    const primaryQ = effectiveLocationId
       ? query(
           collection(db, 'sales'),
           where('locationId', '==', effectiveLocationId),
@@ -487,37 +541,45 @@ export const SalesHistory: React.FC = () => {
         )
       : query(collection(db, 'sales'), orderBy('timestamp', 'desc'), limit(300));
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
+    unsub = onSnapshot(primaryQ, (snapshot) => {
       let salesList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale));
       if (effectiveLocationId) {
         salesList = salesList.filter(s => s.locationId === effectiveLocationId);
       }
       setSales(salesList);
       setLoading(false);
-    }, (error) => {
+    }, (error: any) => {
       console.warn("SalesHistory: Error listening to sales:", error);
-      setLoading(false);
+      if (effectiveLocationId && !isFatalAccessOrQuota(error)) {
+        // Missing composite index on (locationId, timestamp) — fall back to recency query filtered by branch
+        unsub();
+        attachFallback();
+      } else {
+        const msg = String(error?.message || '').toLowerCase();
+        setSalesFetchError(
+          error?.code === 'resource-exhausted' || msg.includes('quota')
+            ? 'Firestore daily quota limit reached. Quota resets at midnight Pacific.'
+            : 'Unable to load sales transactions right now.'
+        );
+        setLoading(false);
+      }
     });
-    return () => unsubscribe();
+
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [effectiveLocationId, profile?.id, queryDateRange, salesCacheInit, activeTab]);
 
   useEffect(() => {
     if (!profile) return;
-    
-    let q = query(
-      collection(db, 'sales'), 
-      where('status', '==', 'pending')
-    );
-    if (effectiveLocationId) {
-      q = query(
-        collection(db, 'sales'),
-        where('locationId', '==', effectiveLocationId),
-        where('status', '==', 'pending')
-      );
-    }
-    
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      let list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale));
+
+    const pendingStatuses = ['pending', 'pending_total_approval', 'pending_promo_approval'];
+    let active = true;
+    let unsub = () => {};
+
+    const sortAndSet = (docs: any[]) => {
+      let list = docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale));
       if (effectiveLocationId) {
         list = list.filter(s => s.locationId === effectiveLocationId);
       }
@@ -527,16 +589,62 @@ export const SalesHistory: React.FC = () => {
         return timeB - timeA;
       });
       setPendingSales(list);
-    }, (err) => {
+    };
+
+    const attachFallback = () => {
+      if (!active) return;
+      const fallbackQ = query(collection(db, 'sales'), where('status', 'in', pendingStatuses));
+      unsub = onSnapshot(fallbackQ, (snapshot) => sortAndSet(snapshot.docs), (err) => {
+        console.warn("SalesHistory: Fallback pending sales query failed:", err);
+      });
+    };
+
+    const primaryQ = effectiveLocationId
+      ? query(
+          collection(db, 'sales'),
+          where('locationId', '==', effectiveLocationId),
+          where('status', 'in', pendingStatuses)
+        )
+      : query(
+          collection(db, 'sales'),
+          where('status', 'in', pendingStatuses)
+        );
+
+    unsub = onSnapshot(primaryQ, (snapshot) => sortAndSet(snapshot.docs), (err: any) => {
       console.warn("Failed to query pending sales directly:", err);
+      if (effectiveLocationId && err?.code !== 'resource-exhausted' && err?.code !== 'permission-denied') {
+        unsub();
+        attachFallback();
+      }
     });
-    
-    return () => unsubscribe();
+
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [effectiveLocationId, profile?.id]);
 
   useEffect(() => {
     if (!profile || !salesCacheInit || queryDateRange || activeTab !== 'voids') return;
-    const q = effectiveLocationId
+
+    let active = true;
+    let unsub = () => {};
+
+    const attachFallback = () => {
+      if (!active) return;
+      const fallbackQ = query(collection(db, 'returnTransactions'), orderBy('timestamp', 'desc'), limit(200));
+      unsub = onSnapshot(fallbackQ, (snapshot) => {
+        let returnsList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        if (effectiveLocationId) {
+          returnsList = returnsList.filter((r: any) => r.locationId === effectiveLocationId);
+        }
+        setReturnTransactions(returnsList);
+      }, (err) => {
+        console.warn("SalesHistory: Fallback error listening to returnTransactions:", err);
+      });
+    };
+
+    const primaryQ = effectiveLocationId
       ? query(
           collection(db, 'returnTransactions'),
           where('locationId', '==', effectiveLocationId),
@@ -544,16 +652,25 @@ export const SalesHistory: React.FC = () => {
           limit(200)
         )
       : query(collection(db, 'returnTransactions'), orderBy('timestamp', 'desc'), limit(200));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
+
+    unsub = onSnapshot(primaryQ, (snapshot) => {
       let returnsList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       if (effectiveLocationId) {
         returnsList = returnsList.filter((r: any) => r.locationId === effectiveLocationId);
       }
       setReturnTransactions(returnsList);
-    }, (error) => {
+    }, (error: any) => {
       console.warn("SalesHistory: Error listening to returnTransactions:", error);
+      if (effectiveLocationId && error?.code !== 'resource-exhausted' && error?.code !== 'permission-denied') {
+        unsub();
+        attachFallback();
+      }
     });
-    return () => unsubscribe();
+
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [effectiveLocationId, profile?.id, queryDateRange, salesCacheInit, activeTab]);
 
   useEffect(() => {
@@ -561,15 +678,19 @@ export const SalesHistory: React.FC = () => {
     const q = query(collection(db, 'financialTransactions'), orderBy('timestamp', 'desc'), limit(ledgerLimit));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       let list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      if (selectedLocationId !== 'all') {
-        list = list.filter((t: any) => t.locationId === selectedLocationId);
+      if (effectiveLocationId) {
+        list = list.filter((t: any) => t.locationId === effectiveLocationId);
       }
       setRawFinancialTransactions(list);
-    }, (error) => {
+    }, (error: any) => {
       console.warn("Ledger error loading financial transactions:", error);
+      const msg = String(error?.message || '').toLowerCase();
+      if (error?.code === 'resource-exhausted' || msg.includes('quota')) {
+        setSalesFetchError('Firestore daily quota limit reached. Quota resets at midnight Pacific.');
+      }
     });
     return () => unsubscribe();
-  }, [selectedLocationId, profile?.id, ledgerLimit, queryDateRange, salesCacheInit, activeTab]);
+  }, [effectiveLocationId, profile?.id, ledgerLimit, queryDateRange, salesCacheInit, activeTab]);
 
   const getPaymentMethodName = React.useCallback((id: string, splits?: any[]) => {
     if (!id) return '';
@@ -893,6 +1014,7 @@ export const SalesHistory: React.FC = () => {
         }
 
         // Process each payment split
+        const createdApprovalTx: any[] = [];
         for (const split of splitsToProcess) {
           const account = accounts.find(a => 
             a.id === split.methodId || 
@@ -911,7 +1033,7 @@ export const SalesHistory: React.FC = () => {
 
           // Create financial transaction record
           const transRef = doc(collection(db, 'financialTransactions'));
-          batch.set(transRef, {
+          const finPayload = {
             amount: split.amount,
             type: 'income',
             accountId: targetAccountId,
@@ -928,11 +1050,56 @@ export const SalesHistory: React.FC = () => {
             createdBy: profile?.id || 'anonymous',
             createdByName: profile?.name || 'Staff',
             accountBalance: newBalance
-          });
+          };
+          batch.set(transRef, finPayload);
+          createdApprovalTx.push({ id: transRef.id, ...finPayload });
         }
+
+        // Update the sale document status and record approval details
+        const isPromo = sale.status === 'pending_promo_approval';
+        const updateData: any = {
+          status: nextStatus,
+          updatedAt: Timestamp.now()
+        };
+
+        if (isPromo) {
+          updateData.promoApprovedBy = profile?.name || 'Administrator';
+          updateData.promoApprovedById = profile?.id || 'admin';
+          updateData.promoApprovedAt = Timestamp.now();
+        } else {
+          updateData.totalApprovedBy = profile?.name || 'Administrator';
+          updateData.totalApprovedById = profile?.id || 'admin';
+          updateData.totalApprovedAt = Timestamp.now();
+        }
+
+        batch.update(saleRef, updateData);
+
+        await batch.commit();
+
+        updateSaleInSalesHistoryCache(sale.id, updateData, createdApprovalTx, sale.locationId).catch(() => {});
+        setSales(prev => prev.map(s => s.id === sale.id ? { ...s, ...updateData } : s));
+        if (createdApprovalTx.length > 0) {
+          setRawFinancialTransactions(prev => [...createdApprovalTx, ...prev]);
+        }
+
+        await logAction(
+          profile, 
+          isPromo ? 'APPROVE_PROMO_SALE' : 'APPROVE_TOTAL_SALE', 
+          isPromo 
+            ? `Approved promo for sale ${sale.id} with code ${sale.promoCode}`
+            : `Approved edited total of ${settings.currency}${sale.total.toFixed(2)} for sale ${sale.id}`, 
+          sale.id, 
+          'sale'
+        );
+
+        toast.success(isPromo 
+          ? `Promo code approved successfully for sale #${(sale.id || '').substring(0, 8)}`
+          : `Edited total approved successfully for sale #${(sale.id || '').substring(0, 8)}`
+        );
+        return;
       }
 
-      // Update the sale document status and record approval details
+      // Update the sale document status and record approval details (pending payment case)
       const isPromo = sale.status === 'pending_promo_approval';
       const updateData: any = {
         status: nextStatus,
@@ -952,6 +1119,9 @@ export const SalesHistory: React.FC = () => {
       batch.update(saleRef, updateData);
 
       await batch.commit();
+
+      updateSaleInSalesHistoryCache(sale.id, updateData, [], sale.locationId).catch(() => {});
+      setSales(prev => prev.map(s => s.id === sale.id ? { ...s, ...updateData } : s));
 
       await logAction(
         profile, 
@@ -1003,6 +1173,9 @@ export const SalesHistory: React.FC = () => {
         locations,
         accounts
       });
+
+      updateSaleInSalesHistoryCache(saleToVoid.id, { status: 'voided', updatedAt: Timestamp.now() }, [], saleToVoid.locationId).catch(() => {});
+      setSales(prev => prev.map(s => s.id === saleToVoid.id ? { ...s, status: 'voided' } : s));
 
       await logAction(profile, 'VOID_SALE', `Voided sale: ${saleToVoid.id} (Deducted from ${account.name})`, saleToVoid.id, 'sale');
       
@@ -1370,6 +1543,7 @@ export const SalesHistory: React.FC = () => {
       });
 
       // Update financial accounts
+      const createdPaidTx: any[] = [];
       for (const split of finalSplits) {
         if (split.methodId) {
           const account = accounts.find(a => 
@@ -1389,7 +1563,7 @@ export const SalesHistory: React.FC = () => {
 
           // Create financial transaction record
           const transRef = doc(collection(db, 'financialTransactions'));
-          batch.set(transRef, {
+          const finPayload = {
             amount: split.amount,
             type: 'income',
             accountId: targetAccountId,
@@ -1406,11 +1580,24 @@ export const SalesHistory: React.FC = () => {
             createdBy: profile?.id || 'anonymous',
             createdByName: profile?.name || 'Staff',
             accountBalance: newBalance
-          });
+          };
+          batch.set(transRef, finPayload);
+          createdPaidTx.push({ id: transRef.id, ...finPayload });
         }
       }
 
       await batch.commit();
+      const paidPatch = {
+        status: 'completed' as const,
+        paymentMethod: finalPaymentMethod,
+        paymentSplits: finalSplits,
+        updatedAt: Timestamp.now()
+      };
+      updateSaleInSalesHistoryCache(selectedSale.id, paidPatch, createdPaidTx, selectedSale.locationId).catch(() => {});
+      setSales(prev => prev.map(s => s.id === selectedSale.id ? { ...s, ...paidPatch } : s));
+      if (createdPaidTx.length > 0) {
+        setRawFinancialTransactions(prev => [...createdPaidTx, ...prev]);
+      }
       await logAction(profile, 'MARK_SALE_PAID', `Marked sale ${selectedSale.id} as paid via ${isSplitPayment ? 'split' : finalSplits[0].methodName}`, selectedSale.id, 'sale');
       
       toast.success('Sale marked as paid');
@@ -1546,19 +1733,15 @@ export const SalesHistory: React.FC = () => {
       s.items.some(item => item.name.toLowerCase().includes(searchLower)) ||
       sellerName.includes(searchLower);
 
-    // Date range filter
+    // Date range filter (local-day boundaries so UTC offset never hides same-day checkouts)
     let matchesDate = true;
     if (dateRange.start) {
       const saleDate = parseTimestampDate(s.timestamp);
-      const start = new Date(dateRange.start);
-      start.setHours(0, 0, 0, 0);
-      matchesDate = matchesDate && saleDate >= start;
+      matchesDate = matchesDate && saleDate >= parseLocalDateBound(dateRange.start, false);
     }
     if (dateRange.end) {
       const saleDate = parseTimestampDate(s.timestamp);
-      const end = new Date(dateRange.end);
-      end.setHours(23, 59, 59, 999);
-      matchesDate = matchesDate && saleDate <= end;
+      matchesDate = matchesDate && saleDate <= parseLocalDateBound(dateRange.end, true);
     }
 
     // Payment filter
@@ -1600,15 +1783,11 @@ export const SalesHistory: React.FC = () => {
     let matchesDate = true;
     if (dateRange.start) {
       const saleDate = parseTimestampDate(s.timestamp);
-      const start = new Date(dateRange.start);
-      start.setHours(0, 0, 0, 0);
-      matchesDate = matchesDate && saleDate >= start;
+      matchesDate = matchesDate && saleDate >= parseLocalDateBound(dateRange.start, false);
     }
     if (dateRange.end) {
       const saleDate = parseTimestampDate(s.timestamp);
-      const end = new Date(dateRange.end);
-      end.setHours(23, 59, 59, 999);
-      matchesDate = matchesDate && saleDate <= end;
+      matchesDate = matchesDate && saleDate <= parseLocalDateBound(dateRange.end, true);
     }
 
     return matchesSearch && matchesDate;
@@ -1626,15 +1805,11 @@ export const SalesHistory: React.FC = () => {
     let matchesDate = true;
     if (dateRange.start) {
       const saleDate = parseTimestampDate(s.timestamp);
-      const start = new Date(dateRange.start);
-      start.setHours(0, 0, 0, 0);
-      matchesDate = matchesDate && saleDate >= start;
+      matchesDate = matchesDate && saleDate >= parseLocalDateBound(dateRange.start, false);
     }
     if (dateRange.end) {
       const saleDate = parseTimestampDate(s.timestamp);
-      const end = new Date(dateRange.end);
-      end.setHours(23, 59, 59, 999);
-      matchesDate = matchesDate && saleDate <= end;
+      matchesDate = matchesDate && saleDate <= parseLocalDateBound(dateRange.end, true);
     }
 
     return matchesSearch && matchesDate;
@@ -1665,15 +1840,11 @@ export const SalesHistory: React.FC = () => {
     let matchesDate = true;
     if (dateRange.start) {
       const tDate = parseTimestampDate(t.timestamp);
-      const start = new Date(dateRange.start);
-      start.setHours(0, 0, 0, 0);
-      matchesDate = matchesDate && tDate >= start;
+      matchesDate = matchesDate && tDate >= parseLocalDateBound(dateRange.start, false);
     }
     if (dateRange.end) {
       const tDate = parseTimestampDate(t.timestamp);
-      const end = new Date(dateRange.end);
-      end.setHours(23, 59, 59, 999);
-      matchesDate = matchesDate && tDate <= end;
+      matchesDate = matchesDate && tDate <= parseLocalDateBound(dateRange.end, true);
     }
 
     let matchesPayment = true;
@@ -1717,11 +1888,23 @@ export const SalesHistory: React.FC = () => {
     return kpiIncludeAll ? filteredLedger : userLedger;
   }, [kpiIncludeAll, filteredLedger, userLedger]);
 
-  const clearFiltersForTab = (_tab = activeTab) => {
+  const clearFiltersForTab = (targetTab = activeTab) => {
     setDateRange(getTodayDateRange());
-    setPaymentFilter(financeCashId || 'cash');
+    setPaymentFilter('all');
     setSearchTerm('');
     setCurrentPage(1);
+
+    // Swap to cached snapshot for targetTab if present, otherwise re-enable bounded live listener
+    if (targetTab === 'sales' || targetTab === 'voids' || targetTab === 'ledger') {
+      const today = getTodayDateRange();
+      handleCheckSalesHistoryCache(today.start, today.end, targetTab).then((hit) => {
+        if (!hit) {
+          setQueryDateRange(null);
+          setSalesCacheInfo(null);
+          setSalesFetchError(null);
+        }
+      });
+    }
   };
 
   const clearFilters = () => clearFiltersForTab(activeTab);
@@ -1855,6 +2038,13 @@ export const SalesHistory: React.FC = () => {
           { label: 'Last 30 Days', key: 'last_30_days' }
         ]}
       />
+
+      {salesFetchError && (
+        <div className="flex items-center gap-2.5 p-3 rounded-md border border-rose-200 bg-rose-50 text-xs font-medium text-rose-800">
+          <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{salesFetchError}</span>
+        </div>
+      )}
 
       <div className="flex flex-col sm:flex-row items-center gap-4">
         <div className="relative flex-1 w-full">
