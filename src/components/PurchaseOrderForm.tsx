@@ -20,9 +20,10 @@ import {
   DialogFooter 
 } from '@/components/ui/dialog';
 import { db } from '@/lib/firebase';
-import { collection, addDoc, Timestamp } from 'firebase/firestore';
+import { collection, addDoc, doc, setDoc, Timestamp } from 'firebase/firestore';
 import { toast } from 'sonner';
 import { OperationType, handleFirestoreError } from '@/lib/firestore-utils';
+import { enqueueTransaction, generateFirestoreDocId, isQuotaError, isQuotaOrNetworkError } from '@/lib/syncQueue';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { logAction } from '@/lib/audit';
@@ -249,10 +250,37 @@ export const PurchaseOrderForm: React.FC<PurchaseOrderFormProps> = ({
         updatedAt: Timestamp.now()
       };
 
-      const docRef = await addDoc(collection(db, 'purchaseOrders'), poData);
-      await logAction(profile, 'CREATE_PO', `Created Purchase Order: ${poData.poNumber} (${poData.items.length} items, Total: ${settings.currency}${totalAmount.toFixed(2)})`, docRef.id, 'purchaseOrder');
-      
-      toast.success('Purchase order created and items successfully ordered');
+      const poId = generateFirestoreDocId('purchaseOrders');
+      let queuedOffline = false;
+      try {
+        await setDoc(doc(db, 'purchaseOrders', poId), poData);
+      } catch (writeErr: any) {
+        if (!isQuotaOrNetworkError(writeErr)) throw writeErr;
+        await enqueueTransaction({
+          id: `po_create_${poId}`,
+          txType: 'purchase_order',
+          mode: 'batch',
+          title: `Purchase Order #${poData.poNumber}`,
+          summary: `${poData.supplierName} • ${poData.items.length} item(s)`,
+          amount: Number(totalAmount || 0),
+          locationId: poData.locationId || null,
+          locationName: locations.find(l => l.id === poData.locationId)?.name || null,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+          steps: [{ kind: 'set', collection: 'purchaseOrders', docId: poId, data: poData }],
+          lastError: isQuotaError(writeErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
+      }
+
+      if (!queuedOffline) {
+        await logAction(profile, 'CREATE_PO', `Created Purchase Order: ${poData.poNumber} (${poData.items.length} items, Total: ${settings.currency}${totalAmount.toFixed(2)})`, poId, 'purchaseOrder');
+        toast.success('Purchase order created and items successfully ordered');
+      } else {
+        toast.warning('Purchase order saved locally — will auto-sync when database refreshes.');
+      }
       clearDraft();
       reset();
       onClose();

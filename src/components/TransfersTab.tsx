@@ -53,6 +53,18 @@ import {
   clearReportCache,
 } from '@/lib/reportCache';
 import { GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
+import {
+  enqueueTransaction,
+  executeBatchSteps,
+  fsIncrement,
+  generateFirestoreDocId,
+  isQuotaError,
+  isQuotaOrNetworkError,
+  isReadQuotaError,
+  isReadQuotaLimitActive,
+  markReadQuotaHit,
+  SyncOperationStep,
+} from '@/lib/syncQueue';
 
 interface TransfersTabProps {
   accounts: FinancialAccount[];
@@ -360,114 +372,231 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
     isSubmittingRef.current = true;
     setIsSubmitting(true);
 
-    try {
-      const result = await runTransaction(db, async (transaction) => {
-        const sourceRef = doc(db, 'accounts', sourceAccountId);
-        const destRef = doc(db, 'accounts', destAccountId);
+    const buildZeroReadTransferPayload = () => {
+      const sourceAcc = accounts.find((a) => a.id === sourceAccountId);
+      const destAcc = accounts.find((a) => a.id === destAccountId);
+      if (!sourceAcc || !destAcc) return null;
+      const currentSourceBalance = Number(sourceAcc.balance || 0);
+      if (currentSourceBalance < amount) {
+        toast.error(
+          `Insufficient funds in ${sourceAcc.name}. Available: ${settings.currency}${currentSourceBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+        );
+        return 'insufficient' as const;
+      }
+      const newSourceBalance = currentSourceBalance - amount;
+      const newDestBalance = Number(destAcc.balance || 0) + amount;
+      const now = Timestamp.now();
+      const transId = generateFirestoreDocId('financialTransactions');
+      const description =
+        transferDescription.trim() || `Fund transfer from ${sourceAcc.name} to ${destAcc.name}`;
+      const newTransfer: Transaction = {
+        id: transId,
+        amount,
+        type: 'transfer',
+        status: 'completed',
+        accountId: sourceAccountId,
+        accountName: sourceAcc.name,
+        toAccountId: destAccountId,
+        toAccountName: destAcc.name,
+        category: 'Fund Transfer',
+        description,
+        timestamp: now,
+        createdBy: profile?.id || 'anonymous',
+        createdByName: profile?.name || user?.email || 'Staff',
+        accountBalance: newSourceBalance,
+        destAccountBalance: newDestBalance,
+      };
+      const steps: SyncOperationStep[] = [
+        {
+          kind: 'update',
+          collection: 'accounts',
+          docId: sourceAccountId,
+          data: { balance: fsIncrement(-amount), lastUpdated: now },
+        },
+        {
+          kind: 'update',
+          collection: 'accounts',
+          docId: destAccountId,
+          data: { balance: fsIncrement(amount), lastUpdated: now },
+        },
+        {
+          kind: 'set',
+          collection: 'financialTransactions',
+          docId: transId,
+          data: newTransfer,
+        },
+      ];
+      return { transId, sourceAcc, destAcc, description, newTransfer, steps };
+    };
 
-        // 1. ALL READS FIRST
-        const sourceSnap = await transaction.get(sourceRef);
-        const destSnap = await transaction.get(destRef);
-
-        if (!sourceSnap.exists() || !destSnap.exists()) {
-          throw new Error('One or both selected accounts could not be found.');
-        }
-
-        const sourceData = sourceSnap.data() as FinancialAccount;
-        const destData = destSnap.data() as FinancialAccount;
-        const currentSourceBalance = Number(sourceData.balance || 0);
-        const currentDestBalance = Number(destData.balance || 0);
-
-        if (currentSourceBalance < amount) {
-          throw new Error(
-            `Insufficient funds in ${sourceData.name}. Available: ${settings.currency}${currentSourceBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
-          );
-        }
-
-        const newSourceBalance = currentSourceBalance - amount;
-        const newDestBalance = currentDestBalance + amount;
-        const now = Timestamp.now();
-        const transRef = doc(collection(db, 'financialTransactions'));
-        const description =
-          transferDescription.trim() || `Fund transfer from ${sourceData.name} to ${destData.name}`;
-
-        // 2. ALL WRITES AFTER READS
-        transaction.update(sourceRef, {
-          balance: newSourceBalance,
-          lastUpdated: now,
-        });
-
-        transaction.update(destRef, {
-          balance: newDestBalance,
-          lastUpdated: now,
-        });
-
-        transaction.set(transRef, {
-          amount,
-          type: 'transfer',
-          status: 'completed',
-          accountId: sourceAccountId,
-          accountName: sourceData.name,
-          toAccountId: destAccountId,
-          toAccountName: destData.name,
-          category: 'Fund Transfer',
-          description,
-          timestamp: now,
-          createdBy: profile?.id || 'anonymous',
-          createdByName: profile?.name || user?.email || 'Staff',
-          accountBalance: newSourceBalance,
-          destAccountBalance: newDestBalance,
-        });
-
-        return {
-          transId: transRef.id,
-          sourceName: sourceData.name,
-          destName: destData.name,
-          newTransfer: {
-            id: transRef.id,
-            amount,
-            type: 'transfer',
-            status: 'completed',
-            accountId: sourceAccountId,
-            accountName: sourceData.name,
-            toAccountId: destAccountId,
-            toAccountName: destData.name,
-            category: 'Fund Transfer',
-            description,
-            timestamp: now,
-            createdBy: profile?.id || 'anonymous',
-            createdByName: profile?.name || user?.email || 'Staff',
-            accountBalance: newSourceBalance,
-            destAccountBalance: newDestBalance,
-          } as Transaction,
-        };
-      });
-
+    const recordLocalTransferUi = async (newTransfer: Transaction) => {
       const todayStr = getTodayStr();
       if (activeRange.startDate <= todayStr && activeRange.endDate >= todayStr) {
-        setTransfers((prev) => [result.newTransfer, ...prev]);
+        setTransfers((prev) => [newTransfer, ...prev]);
         const key = buildReportCacheKey('transfers', activeRange);
-        await patchCachedReport<Transaction[]>(key, (prev) => [result.newTransfer, ...prev]).then((updated) => {
+        await patchCachedReport<Transaction[]>(key, (prev) => [newTransfer, ...prev]).then((updated) => {
           if (updated) {
             setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
           }
         });
       }
-
-      await logAction(
-        profile,
-        'FUND_TRANSFER',
-        `Transferred ${settings.currency}${amount.toLocaleString(undefined, { minimumFractionDigits: 2 })} from ${result.sourceName} to ${result.destName}`,
-        result.transId,
-        'transaction'
-      );
-
-      toast.success('Funds transferred successfully!');
       setTransferAmount(0);
       setSourceAccountId('');
       setDestAccountId('');
       setTransferDescription('');
+    };
+
+    try {
+      let useZeroRead = isReadQuotaLimitActive();
+      let txResult: { transId: string; sourceName: string; destName: string; newTransfer: Transaction } | null = null;
+
+      if (!useZeroRead) {
+        try {
+          txResult = await runTransaction(db, async (transaction) => {
+            const sourceRef = doc(db, 'accounts', sourceAccountId);
+            const destRef = doc(db, 'accounts', destAccountId);
+
+            // 1. ALL READS FIRST
+            const sourceSnap = await transaction.get(sourceRef);
+            const destSnap = await transaction.get(destRef);
+
+            if (!sourceSnap.exists() || !destSnap.exists()) {
+              throw new Error('One or both selected accounts could not be found.');
+            }
+
+            const sourceData = sourceSnap.data() as FinancialAccount;
+            const destData = destSnap.data() as FinancialAccount;
+            const currentSourceBalance = Number(sourceData.balance || 0);
+            const currentDestBalance = Number(destData.balance || 0);
+
+            if (currentSourceBalance < amount) {
+              throw new Error(
+                `Insufficient funds in ${sourceData.name}. Available: ${settings.currency}${currentSourceBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+              );
+            }
+
+            const newSourceBalance = currentSourceBalance - amount;
+            const newDestBalance = currentDestBalance + amount;
+            const now = Timestamp.now();
+            const transRef = doc(collection(db, 'financialTransactions'));
+            const description =
+              transferDescription.trim() || `Fund transfer from ${sourceData.name} to ${destData.name}`;
+
+            // 2. ALL WRITES AFTER READS
+            transaction.update(sourceRef, {
+              balance: newSourceBalance,
+              lastUpdated: now,
+            });
+
+            transaction.update(destRef, {
+              balance: newDestBalance,
+              lastUpdated: now,
+            });
+
+            transaction.set(transRef, {
+              amount,
+              type: 'transfer',
+              status: 'completed',
+              accountId: sourceAccountId,
+              accountName: sourceData.name,
+              toAccountId: destAccountId,
+              toAccountName: destData.name,
+              category: 'Fund Transfer',
+              description,
+              timestamp: now,
+              createdBy: profile?.id || 'anonymous',
+              createdByName: profile?.name || user?.email || 'Staff',
+              accountBalance: newSourceBalance,
+              destAccountBalance: newDestBalance,
+            });
+
+            return {
+              transId: transRef.id,
+              sourceName: sourceData.name,
+              destName: destData.name,
+              newTransfer: {
+                id: transRef.id,
+                amount,
+                type: 'transfer',
+                status: 'completed',
+                accountId: sourceAccountId,
+                accountName: sourceData.name,
+                toAccountId: destAccountId,
+                toAccountName: destData.name,
+                category: 'Fund Transfer',
+                description,
+                timestamp: now,
+                createdBy: profile?.id || 'anonymous',
+                createdByName: profile?.name || user?.email || 'Staff',
+                accountBalance: newSourceBalance,
+                destAccountBalance: newDestBalance,
+              } as Transaction,
+            };
+          });
+        } catch (txErr: any) {
+          if (isReadQuotaError(txErr)) {
+            markReadQuotaHit(
+              'Daily read threshold reached. Live reads are paused — transfers save using write-only mode.'
+            );
+            useZeroRead = true;
+          } else {
+            throw txErr;
+          }
+        }
+      }
+
+      if (useZeroRead) {
+        const built = buildZeroReadTransferPayload();
+        if (built === 'insufficient' || !built) return;
+        await executeBatchSteps(built.steps);
+        txResult = {
+          transId: built.transId,
+          sourceName: built.sourceAcc.name,
+          destName: built.destAcc.name,
+          newTransfer: built.newTransfer,
+        };
+      }
+
+      if (txResult) {
+        await recordLocalTransferUi(txResult.newTransfer);
+        await logAction(
+          profile,
+          'FUND_TRANSFER',
+          `Transferred ${settings.currency}${amount.toLocaleString(undefined, { minimumFractionDigits: 2 })} from ${txResult.sourceName} to ${txResult.destName}`,
+          txResult.transId,
+          'transaction'
+        );
+        toast.success(
+          useZeroRead
+            ? 'Funds transferred successfully (read-free mode)!'
+            : 'Funds transferred successfully!'
+        );
+      }
     } catch (error: any) {
+      if (isQuotaOrNetworkError(error)) {
+        const built = buildZeroReadTransferPayload();
+        if (built === 'insufficient') return;
+        if (built) {
+          await enqueueTransaction({
+            id: `transfer_${built.transId}`,
+            txType: 'fund_transfer',
+            mode: 'batch',
+            title: `Transfer • ${built.sourceAcc.name} → ${built.destAcc.name}`,
+            summary: built.description,
+            amount,
+            createdBy: profile?.id || 'anonymous',
+            createdByName: profile?.name || user?.email || 'Staff',
+            steps: built.steps,
+            lastError: isQuotaError(error)
+              ? 'Database daily limit reached. Saved locally for manual upload.'
+              : 'Saved while offline. Upload manually when reconnected.',
+          });
+
+          await recordLocalTransferUi(built.newTransfer);
+          toast.warning('Transfer saved locally — click Upload on Home once database limit resets.');
+          return;
+        }
+      }
       console.error('Failed to complete transfer:', error);
       toast.error(error?.message || 'Failed to complete transfer');
     } finally {
@@ -636,6 +765,33 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
 
       setSelectedTransfer(null);
     } catch (error: any) {
+      if (isQuotaOrNetworkError(error) && selectedTransfer) {
+        const mode = selectedTransfer.status === 'reversed' ? 'delete' : actionMode;
+        await enqueueTransaction({
+          id: `transfer_action_${selectedTransfer.id}_${mode}`,
+          txType: 'transfer_action',
+          mode: 'live_action',
+          title: `${mode === 'reverse' ? 'Reverse' : 'Delete'} Transfer • ${selectedTransfer.accountName || 'Source'} → ${selectedTransfer.toAccountName || 'Dest'}`,
+          summary: `${selectedTransfer.description || 'Fund transfer'} • Will verify live balances first`,
+          amount: Number(selectedTransfer.amount || 0),
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || user?.email || 'Admin',
+          actionPayload: {
+            targetId: selectedTransfer.id,
+            mode,
+            profileId: profile?.id || 'anonymous',
+            profileName: profile?.name || user?.email || 'Admin',
+          },
+          lastError: isQuotaError(error)
+            ? 'Queued safely — requires live balance check before reversing.'
+            : 'Saved while offline — will verify balances once reconnected.',
+        });
+        toast.warning(
+          `Transfer ${mode === 'reverse' ? 'reversal' : 'deletion'} queued locally — will run once database refreshes.`
+        );
+        setSelectedTransfer(null);
+        return;
+      }
       console.error('Failed to reverse/delete transfer:', error);
       toast.error(error?.message || 'Failed to update transfer');
     } finally {

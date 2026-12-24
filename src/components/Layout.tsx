@@ -19,7 +19,9 @@ import {
   Clock,
   Wifi,
   WifiOff,
-  Database
+  Database,
+  CloudOff,
+  RefreshCw
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useLocations } from '../contexts/LocationContext';
@@ -33,6 +35,17 @@ import { cn } from '@/lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
 import { Badge } from '@/components/ui/badge';
 import greenVaporWave from '@/assets/images/green_vapor_wave_1786985245951.jpg';
+import { SyncQueueSheet } from './SyncQueueSheet';
+import {
+  DbUploadStatus,
+  QueuedTransaction,
+  getDbUploadStatus,
+  publishPendingSyncBeacon,
+  startSyncQueueMonitor,
+  subscribeDbUploadStatus,
+  subscribeSyncQueue,
+} from '@/lib/syncQueue';
+import { useRemotePendingSync } from '@/hooks/useRemotePendingSync';
 
 const navItems = [
   { name: 'Home', path: '/home', icon: HomeIcon, roles: ['admin', 'manager', 'staff'] },
@@ -58,6 +71,11 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const [pendingCount, setPendingCount] = React.useState(0);
   const [pendingPromoCount, setPendingPromoCount] = React.useState(0);
   const [pendingRequestsCount, setPendingRequestsCount] = React.useState(0);
+  const [queuedItems, setQueuedItems] = React.useState<QueuedTransaction[]>([]);
+  const [isSyncingQueue, setIsSyncingQueue] = React.useState(false);
+  const [isSyncSheetOpen, setIsSyncSheetOpen] = React.useState(false);
+  const [dbStatus, setDbStatus] = React.useState<DbUploadStatus>(() => getDbUploadStatus());
+  const { otherDevices, totalPendingItems: remotePendingCount } = useRemotePendingSync(Boolean(isAdmin && user?.uid));
 
   React.useEffect(() => {
     if (!profile) return;
@@ -119,6 +137,38 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
+
+  React.useEffect(() => {
+    const unsubscribe = subscribeSyncQueue((items, syncing) => {
+      setQueuedItems(items);
+      setIsSyncingQueue(syncing);
+    });
+    const unsubStatus = subscribeDbUploadStatus((nextStatus) => {
+      setDbStatus(nextStatus);
+    });
+    const stopMonitor = startSyncQueueMonitor();
+    return () => {
+      unsubscribe();
+      unsubStatus();
+      stopMonitor();
+    };
+  }, []);
+
+  // Publish compact zero-read status beacon to users/{uid} when local queue changes
+  React.useEffect(() => {
+    const uid = user?.uid || profile?.id;
+    if (!uid || !isOnline) return;
+    const fallbackBranchName =
+      locations.find((l) => l.id === profile?.locationId)?.name ||
+      (selectedLocationId !== 'all' ? locations.find((l) => l.id === selectedLocationId)?.name : null) ||
+      null;
+    publishPendingSyncBeacon({
+      uid,
+      userName: profile?.name || user?.email?.split('@')[0] || 'Staff',
+      fallbackBranchName,
+      items: queuedItems,
+    }).catch(() => {});
+  }, [queuedItems, user?.uid, profile?.id, profile?.name, profile?.locationId, selectedLocationId, locations, isOnline]);
 
   const handleLogout = async () => {
     try {
@@ -304,7 +354,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               </div>
 
               {/* Center: Inset Navigation Tray on Tablet & Desktop */}
-              <div className="hidden md:flex items-center neu-inset rounded-lg p-1 md:p-1.5 gap-0.5 md:gap-1 xl:gap-1.5 overflow-x-auto custom-scrollbar max-w-[58vw] lg:max-w-none">
+              <div className="hidden md:flex items-center gap-2 max-w-[60vw] lg:max-w-none">
+                <div className="flex items-center neu-inset rounded-lg p-1 md:p-1.5 gap-0.5 md:gap-1 xl:gap-1.5 overflow-x-auto custom-scrollbar">
                 {navItems
                   .filter(item => {
                     const currentRole = isAdmin ? 'admin' : (profile?.role || 'staff');
@@ -350,6 +401,46 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                       </Link>
                     );
                   })}
+                </div>
+
+                {/* Database Upload Status Light right beside the menu */}
+                <button
+                  type="button"
+                  onClick={() => setIsSyncSheetOpen(true)}
+                  title={
+                    dbStatus.state === 'quota'
+                      ? 'Red light: Database daily limit reached — cannot upload right now. New entries save locally.'
+                      : !isOnline || dbStatus.state === 'offline'
+                        ? 'Amber light: Offline — new entries save locally.'
+                        : 'Green light: Database ready to accept uploads.'
+                  }
+                  className={cn(
+                    "h-8 px-2.5 rounded-full flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider shrink-0 transition-all cursor-pointer border shadow-xs",
+                    dbStatus.state === 'quota'
+                      ? "bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100"
+                      : !isOnline || dbStatus.state === 'offline'
+                        ? "bg-amber-50 border-amber-300 text-amber-700 hover:bg-amber-100"
+                        : "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "w-2.5 h-2.5 rounded-full shrink-0",
+                      dbStatus.state === 'quota'
+                        ? "bg-rose-600 ring-2 ring-rose-300 animate-pulse"
+                        : !isOnline || dbStatus.state === 'offline'
+                          ? "bg-amber-500 ring-2 ring-amber-200"
+                          : "bg-emerald-500 ring-2 ring-emerald-200"
+                    )}
+                  />
+                  <span className="hidden xl:inline whitespace-nowrap">
+                    {dbStatus.state === 'quota'
+                      ? 'Limit Hit'
+                      : !isOnline || dbStatus.state === 'offline'
+                        ? 'Offline'
+                        : 'Upload OK'}
+                  </span>
+                </button>
               </div>
 
               {/* Right: Location Selector, Status & User Profile matching screenshot */}
@@ -375,14 +466,54 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   </Select>
                 </div>
 
+                {/* Admin Cross-Device Pending Alert */}
+                {isAdmin && otherDevices.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSyncSheetOpen(true)}
+                    className="h-8 md:h-9 px-2.5 md:px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[10px] md:text-[11px] font-black flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+                    title="Other users/branches have un-uploaded local data"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                    <span>{remotePendingCount} Remote</span>
+                  </button>
+                )}
+
+                {/* Pending Sync Queue Trigger */}
+                {queuedItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSyncSheetOpen(true)}
+                    className="h-8 md:h-9 px-2.5 md:px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-[10px] md:text-[11px] font-black flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+                    title="View and sync locally queued transactions"
+                  >
+                    {isSyncingQueue ? (
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <CloudOff className="w-3.5 h-3.5" />
+                    )}
+                    <span>{queuedItems.length} Pending</span>
+                  </button>
+                )}
+
                 {/* Offline / Synced Badge */}
                 {isOnline ? (
-                  <Badge variant="outline" className="h-8 md:h-9 neu-btn text-emerald-600 text-[10px] md:text-[11px] font-black px-2 md:px-3 rounded-xl flex items-center gap-1 md:gap-1.5 border-0 shadow-xs">
+                  <Badge
+                    variant="outline"
+                    onClick={() => setIsSyncSheetOpen(true)}
+                    className="h-8 md:h-9 neu-btn text-emerald-600 text-[10px] md:text-[11px] font-black px-2 md:px-3 rounded-xl flex items-center gap-1 md:gap-1.5 border-0 shadow-xs cursor-pointer"
+                    title="Open sync queue"
+                  >
                     <Wifi className="w-3 md:w-3.5 h-3 md:h-3.5 text-emerald-600" />
                     <span>SYNCED</span>
                   </Badge>
                 ) : (
-                  <Badge variant="outline" className="h-8 md:h-9 neu-btn text-amber-600 text-[10px] md:text-[11px] font-black px-2 md:px-3 rounded-xl flex items-center gap-1 md:gap-1.5 border-0 shadow-xs">
+                  <Badge
+                    variant="outline"
+                    onClick={() => setIsSyncSheetOpen(true)}
+                    className="h-8 md:h-9 neu-btn text-amber-600 text-[10px] md:text-[11px] font-black px-2 md:px-3 rounded-xl flex items-center gap-1 md:gap-1.5 border-0 shadow-xs cursor-pointer"
+                    title="Open sync queue"
+                  >
                     <WifiOff className="w-3 md:w-3.5 h-3 md:h-3.5 text-amber-600" />
                     <span>OFFLINE</span>
                   </Badge>
@@ -406,8 +537,52 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 </div>
               </div>
 
-              {/* Mobile Menu Trigger */}
+              {/* Mobile Menu Trigger + Status Light */}
               <div className="flex items-center gap-2 md:hidden">
+                <button
+                  type="button"
+                  onClick={() => setIsSyncSheetOpen(true)}
+                  title={
+                    dbStatus.state === 'quota'
+                      ? 'Database limit reached — cannot upload'
+                      : !isOnline || dbStatus.state === 'offline'
+                        ? 'Offline'
+                        : 'Ready to upload'
+                  }
+                  className={cn(
+                    "h-9 w-9 rounded-lg flex items-center justify-center border shadow-xs",
+                    dbStatus.state === 'quota'
+                      ? "bg-rose-50 border-rose-300"
+                      : !isOnline || dbStatus.state === 'offline'
+                        ? "bg-amber-50 border-amber-300"
+                        : "bg-emerald-50 border-emerald-200"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "w-3 h-3 rounded-full",
+                      dbStatus.state === 'quota'
+                        ? "bg-rose-600 ring-2 ring-rose-300 animate-pulse"
+                        : !isOnline || dbStatus.state === 'offline'
+                          ? "bg-amber-500 ring-2 ring-amber-200"
+                          : "bg-emerald-500 ring-2 ring-emerald-200"
+                    )}
+                  />
+                </button>
+                {queuedItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSyncSheetOpen(true)}
+                    className="h-9 px-2.5 rounded-lg bg-amber-500 text-white text-[10px] font-black flex items-center gap-1 shadow-xs"
+                  >
+                    {isSyncingQueue ? (
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <CloudOff className="w-3.5 h-3.5" />
+                    )}
+                    <span>{queuedItems.length}</span>
+                  </button>
+                )}
                 <Sheet open={isMobileMenuOpen} onOpenChange={setIsMobileMenuOpen}>
                   <SheetTrigger render={<Button variant="ghost" className="neu-btn text-slate-700 h-9 w-9 p-0 flex items-center justify-center rounded-lg" />}>
                     <Menu className="w-5 h-5" />
@@ -520,6 +695,17 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           </motion.div>
         </AnimatePresence>
       </main>
+
+      <SyncQueueSheet
+        open={isSyncSheetOpen}
+        onOpenChange={setIsSyncSheetOpen}
+        items={queuedItems}
+        syncing={isSyncingQueue}
+        isOnline={isOnline}
+        dbStatus={dbStatus}
+        isAdmin={isAdmin}
+        remoteDevices={otherDevices}
+      />
     </div>
   );
 };

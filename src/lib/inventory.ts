@@ -9,6 +9,12 @@ import {
 import { db } from './firebase';
 import { SaleItem, Sale, UserProfile, Location } from '@/types';
 import { logAction } from './audit';
+import {
+  SyncOperationStep,
+  fsIncrement,
+  generateFirestoreDocId,
+  executeBatchSteps,
+} from './syncQueue';
 
 export interface AuthoritativeInventoryResult {
   success: boolean;
@@ -562,3 +568,179 @@ export async function authoritativeVoidSale(params: {
     };
   });
 }
+
+/**
+ * Builds an idempotent, zero-read writeBatch queue payload for a POS checkout
+ * so sales can still be completed when Firestore read quota is exhausted or offline.
+ */
+export function buildPosSaleQueuePayload(params: {
+  saleId: string;
+  saleData: any;
+  cart: SaleItem[];
+  checkoutLocationId: string;
+  resolvedSplits: any[];
+  isPending: boolean;
+  isPromoPending: boolean;
+  isTotalPending: boolean;
+  customerDetails: any;
+  locations: Location[];
+  profile: UserProfile | null;
+  accounts: any[];
+  queuedOffline?: boolean;
+}): {
+  steps: SyncOperationStep[];
+  finalizedSale: any;
+  createdTransactions: any[];
+} {
+  const {
+    saleId,
+    saleData,
+    cart,
+    checkoutLocationId,
+    resolvedSplits,
+    isPending,
+    isPromoPending,
+    isTotalPending,
+    customerDetails,
+    locations,
+    profile,
+    accounts,
+    queuedOffline = true,
+  } = params;
+
+  const nowTs = Timestamp.now();
+  const steps: SyncOperationStep[] = [];
+
+  // Consolidate cart quantities by productId
+  const qtyByProduct = new Map<string, number>();
+  for (const item of cart) {
+    qtyByProduct.set(item.productId, (qtyByProduct.get(item.productId) || 0) + Number(item.quantity || 0));
+  }
+
+  for (const [productId, qty] of qtyByProduct.entries()) {
+    if (qty <= 0) continue;
+    steps.push({
+      kind: 'update',
+      collection: 'products',
+      docId: productId,
+      data: {
+        stock: fsIncrement(-qty),
+        [`stocks.${checkoutLocationId}`]: fsIncrement(-qty),
+        updatedAt: nowTs,
+      },
+    });
+  }
+
+  const finalizedSaleData = {
+    ...saleData,
+    stockDeducted: true,
+    queuedOffline,
+    updatedAt: nowTs,
+  };
+
+  steps.push({
+    kind: 'set',
+    collection: 'sales',
+    docId: saleId,
+    data: finalizedSaleData,
+  });
+
+  const createdTransactions: any[] = [];
+  if (!isPending && !isPromoPending && !isTotalPending) {
+    for (const split of resolvedSplits) {
+      if (!split.methodId) continue;
+      const account = accounts.find((a) => a.id === split.methodId) || {
+        name: split.methodName,
+        balance: 0,
+      };
+      const newBalance = Number(account.balance || 0) + Number(split.amount || 0);
+
+      steps.push({
+        kind: 'update',
+        collection: 'accounts',
+        docId: split.methodId,
+        data: {
+          balance: fsIncrement(Number(split.amount || 0)),
+          lastUpdated: nowTs,
+        },
+      });
+
+      const finId = generateFirestoreDocId('financialTransactions');
+      const finPayload = {
+        amount: split.amount,
+        type: 'income' as const,
+        accountId: split.methodId,
+        accountName: split.methodName,
+        locationId: checkoutLocationId || null,
+        locationName: locations.find((l) => l.id === checkoutLocationId)?.name || null,
+        category: 'Sales',
+        description: saleData.isTotalEdited
+          ? `Sale Payment (Edited Total) #${saleId.substring(0, 8)}: ${customerDetails.name || 'Walk-In'}`
+          : `Sale Payment #${saleId.substring(0, 8)}: ${customerDetails.name || 'Walk-In'}`,
+        reference: split.reference || saleId,
+        saleId,
+        timestamp: nowTs,
+        createdBy: profile?.id || 'anonymous',
+        createdByName: profile?.name || 'Staff',
+        accountBalance: newBalance,
+      };
+
+      steps.push({
+        kind: 'set',
+        collection: 'financialTransactions',
+        docId: finId,
+        data: finPayload,
+      });
+      createdTransactions.push({ id: finId, ...finPayload });
+    }
+  }
+
+  return {
+    steps,
+    finalizedSale: { id: saleId, ...finalizedSaleData },
+    createdTransactions,
+  };
+}
+
+/**
+ * Executes a POS sale using pure writeBatch + increment (0 Firestore reads).
+ * Used automatically when the daily read threshold has been reached so checkouts
+ * stop consuming read quota while continuing to write directly to Firestore.
+ */
+export async function executeZeroReadSaleBatch(params: {
+  saleId: string;
+  saleData: any;
+  cart: SaleItem[];
+  checkoutLocationId: string;
+  resolvedSplits: any[];
+  isPending: boolean;
+  isPromoPending: boolean;
+  isTotalPending: boolean;
+  customerDetails: any;
+  locations: Location[];
+  profile: UserProfile | null;
+  accounts: any[];
+}): Promise<AuthoritativeInventoryResult> {
+  if (!params.cart || params.cart.length === 0) {
+    throw new Error('Cannot execute sale with empty cart.');
+  }
+  if (!params.checkoutLocationId || params.checkoutLocationId === 'all') {
+    throw new Error('A valid specific branch location is required for inventory deduction.');
+  }
+
+  const payload = buildPosSaleQueuePayload({
+    ...params,
+    queuedOffline: false,
+  });
+
+  await executeBatchSteps(payload.steps);
+
+  return {
+    success: true,
+    saleId: params.saleId,
+    finalizedSale: payload.finalizedSale,
+    createdTransactions: payload.createdTransactions,
+    itemDeductions: [],
+  };
+}
+

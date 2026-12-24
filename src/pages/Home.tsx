@@ -16,10 +16,15 @@ import {
   Sparkles,
   ShieldCheck,
   Layers,
-  ChevronDown
+  ChevronDown,
+  CloudOff,
+  Upload,
+  Loader2,
+  AlertTriangle
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useLocations } from '../contexts/LocationContext';
+import { useSettings } from '../contexts/SettingsContext';
 import { cn } from '@/lib/utils';
 import {
   DropdownMenu,
@@ -27,12 +32,57 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { SyncQueueSheet } from '@/components/SyncQueueSheet';
+import {
+  DbUploadStatus,
+  QueuedTransaction,
+  getDbUploadStatus,
+  processSyncQueue,
+  subscribeDbUploadStatus,
+  subscribeSyncQueue,
+} from '@/lib/syncQueue';
+import { useRemotePendingSync } from '@/hooks/useRemotePendingSync';
 import greenVaporWave from '@/assets/images/green_vapor_wave_1786985245951.jpg';
 
 export const Home: React.FC = () => {
   const { profile, isAdmin, isManager } = useAuth();
   const { locations, selectedLocationId, setSelectedLocationId, selectedLocation } = useLocations();
+  const { settings } = useSettings();
   const navigate = useNavigate();
+
+  const [queuedItems, setQueuedItems] = React.useState<QueuedTransaction[]>([]);
+  const [isSyncingQueue, setIsSyncingQueue] = React.useState(false);
+  const [dbStatus, setDbStatus] = React.useState<DbUploadStatus>(() => getDbUploadStatus());
+  const [isOnline, setIsOnline] = React.useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [isSyncSheetOpen, setIsSyncSheetOpen] = React.useState(false);
+  const { otherDevices, totalPendingItems: remotePendingCount } = useRemotePendingSync(Boolean(isAdmin));
+
+  React.useEffect(() => {
+    const unsubQueue = subscribeSyncQueue((items, syncing) => {
+      setQueuedItems(items);
+      setIsSyncingQueue(syncing);
+    });
+    const unsubStatus = subscribeDbUploadStatus((status) => {
+      setDbStatus(status);
+    });
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      unsubQueue();
+      unsubStatus();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  const queuedTotal = queuedItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+  const handleManualUpload = async () => {
+    await processSyncQueue({ manual: true });
+  };
 
   const activeLocationName = selectedLocation ? selectedLocation.name : 'All Store Locations';
   const userName = profile?.name ? profile.name.split(' ')[0] : (profile?.email ? profile.email.split('@')[0] : 'Van');
@@ -191,6 +241,45 @@ export const Home: React.FC = () => {
               >
                 Directory
               </button>
+
+              {/* Database Upload Status Light beside the menu */}
+              <button
+                type="button"
+                onClick={() => setIsSyncSheetOpen(true)}
+                title={
+                  dbStatus.state === 'quota'
+                    ? 'Red light: Database daily limit reached — cannot upload right now'
+                    : !isOnline || dbStatus.state === 'offline'
+                      ? 'Amber light: Offline — new entries are saved locally'
+                      : 'Green light: Database ready for uploads'
+                }
+                className={cn(
+                  "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] sm:text-[11px] font-black uppercase tracking-wider border cursor-pointer transition-colors",
+                  dbStatus.state === 'quota'
+                    ? "bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100"
+                    : !isOnline || dbStatus.state === 'offline'
+                      ? "bg-amber-50 border-amber-300 text-amber-700 hover:bg-amber-100"
+                      : "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                )}
+              >
+                <span
+                  className={cn(
+                    "w-2.5 h-2.5 rounded-full shrink-0",
+                    dbStatus.state === 'quota'
+                      ? "bg-rose-600 ring-2 ring-rose-300 animate-pulse"
+                      : !isOnline || dbStatus.state === 'offline'
+                        ? "bg-amber-500 ring-2 ring-amber-200"
+                        : "bg-emerald-500 ring-2 ring-emerald-200"
+                  )}
+                />
+                <span>
+                  {dbStatus.state === 'quota'
+                    ? 'Limit Hit'
+                    : !isOnline || dbStatus.state === 'offline'
+                      ? 'Offline'
+                      : 'Upload OK'}
+                </span>
+              </button>
             </nav>
 
             {/* Right: Location Pill & Launch POS Button */}
@@ -232,6 +321,112 @@ export const Home: React.FC = () => {
               </button>
             </div>
           </header>
+
+          {/* Pending Local Upload Prompt Banner */}
+          {(queuedItems.length > 0 || dbStatus.state === 'quota') && (
+            <div
+              className={cn(
+                "relative z-10 mt-2.5 rounded-lg border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0 shadow-xs",
+                queuedItems.length > 0
+                  ? "bg-amber-50 border-amber-300 text-amber-950"
+                  : "bg-rose-50 border-rose-300 text-rose-950"
+              )}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className={cn(
+                    "w-8 h-8 rounded-md flex items-center justify-center shrink-0",
+                    queuedItems.length > 0
+                      ? "bg-amber-500/20 text-amber-700"
+                      : "bg-rose-500/20 text-rose-700"
+                  )}
+                >
+                  {queuedItems.length > 0 ? (
+                    <CloudOff className="w-4 h-4" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  {queuedItems.length > 0 ? (
+                    <>
+                      <p className="text-xs sm:text-sm font-black leading-tight">
+                        {queuedItems.length} transaction{queuedItems.length === 1 ? '' : 's'} not yet uploaded to the database
+                        {queuedTotal > 0
+                          ? ` (${settings.currency}${queuedTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+                          : ''}
+                      </p>
+                      <p className="text-[11px] font-medium text-amber-800 leading-tight mt-0.5">
+                        Saved locally due to exceeding database limit or being offline. Click <strong>Upload Now</strong> when ready — uploaded items clear from this device automatically.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-xs sm:text-sm font-black leading-tight">
+                        Database limit reached — direct uploads are currently blocked
+                      </p>
+                      <p className="text-[11px] font-medium text-rose-800 leading-tight mt-0.5">
+                        New transactions will be safely saved on this device until you manually upload them later.
+                      </p>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsSyncSheetOpen(true)}
+                  className="px-3 py-1.5 rounded-md bg-white border border-slate-300 text-xs font-bold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                >
+                  Review
+                </button>
+                {queuedItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleManualUpload}
+                    disabled={isSyncingQueue || !isOnline}
+                    className="px-3.5 py-1.5 rounded-md bg-[#1A2B4B] hover:bg-[#14223B] disabled:opacity-60 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-xs"
+                  >
+                    {isSyncingQueue ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isSyncingQueue ? 'Uploading...' : 'Upload Now'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Admin Alert: Un-uploaded local data on other devices/branches */}
+          {isAdmin && otherDevices.length > 0 && (
+            <div className="relative z-10 mt-2 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 text-rose-950 shadow-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse shrink-0" />
+                <p className="text-xs font-bold leading-snug truncate">
+                  <strong className="font-black">
+                    {remotePendingCount} un-uploaded item{remotePendingCount === 1 ? '' : 's'}
+                  </strong>{' '}
+                  on other devices:{' '}
+                  {otherDevices
+                    .map(
+                      (d) =>
+                        `${d.userName} (${d.branchNames.length > 0 ? d.branchNames.join(', ') : 'Branch N/A'}: ${d.count})`
+                    )
+                    .join(' • ')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSyncSheetOpen(true)}
+                className="px-2.5 py-1 rounded-md bg-white border border-rose-300 text-[11px] font-black text-rose-700 hover:bg-rose-100 cursor-pointer shrink-0"
+              >
+                View Details
+              </button>
+            </div>
+          )}
 
           {/* Hero Main Content Split */}
           <div className="relative z-10 grid grid-cols-1 md:grid-cols-12 gap-4 md:gap-6 lg:gap-10 xl:gap-12 items-center flex-1 min-h-0 my-auto py-2">
@@ -369,8 +564,21 @@ export const Home: React.FC = () => {
                     <Layers className="w-4.5 h-4.5 text-amber-400" />
                     <span>Operations Hub</span>
                   </div>
-                  <span className="text-xs font-bold text-emerald-400 tracking-wide">
-                    Online & Synced
+                  <span
+                    className={cn(
+                      "text-xs font-bold tracking-wide",
+                      dbStatus.state === 'quota'
+                        ? "text-rose-400"
+                        : !isOnline || dbStatus.state === 'offline'
+                          ? "text-amber-400"
+                          : "text-emerald-400"
+                    )}
+                  >
+                    {dbStatus.state === 'quota'
+                      ? 'Limit Reached'
+                      : !isOnline || dbStatus.state === 'offline'
+                        ? 'Offline (Local)'
+                        : 'Online & Ready'}
                   </span>
                 </div>
 
@@ -423,6 +631,17 @@ export const Home: React.FC = () => {
         </div>
 
       </div>
+
+      <SyncQueueSheet
+        open={isSyncSheetOpen}
+        onOpenChange={setIsSyncSheetOpen}
+        items={queuedItems}
+        syncing={isSyncingQueue}
+        isOnline={isOnline}
+        dbStatus={dbStatus}
+        isAdmin={isAdmin}
+        remoteDevices={otherDevices}
+      />
 
     </div>
   );

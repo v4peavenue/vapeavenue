@@ -13,7 +13,7 @@ import { Badge } from '@/components/ui/badge';
 import { DataTablePagination } from '@/components/DataTablePagination';
 import { TrendingDown, Trash2, Database, RotateCcw } from 'lucide-react';
 import { db } from '@/lib/firebase';
-import { collection, addDoc, updateDoc, doc, increment, Timestamp, deleteDoc, getCountFromServer, getDocs, query, where, orderBy, limit } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, doc, increment, Timestamp, deleteDoc, getCountFromServer, getDocs, query, where, orderBy, limit, writeBatch } from 'firebase/firestore';
 import { logAction } from '@/lib/audit';
 import { toast } from 'sonner';
 import { FinancialAccount, Transaction } from '@/types';
@@ -26,6 +26,14 @@ import {
   patchCachedReport,
   clearReportCache,
 } from '@/lib/reportCache';
+import {
+  enqueueTransaction,
+  fsIncrement,
+  generateFirestoreDocId,
+  isQuotaError,
+  isQuotaOrNetworkError,
+  SyncOperationStep,
+} from '@/lib/syncQueue';
 
 interface ExpensesTabProps {
   accounts: FinancialAccount[];
@@ -350,50 +358,78 @@ export const ExpensesTab: React.FC<ExpensesTabProps> = ({
 
     const location = locations.find(l => l.id === locationIdResolved);
     const newBalance = (account.balance || 0) - expenseAmount;
+    const nowTs = Timestamp.now();
+    const transId = generateFirestoreDocId('financialTransactions');
+    const txPayload = {
+      amount: expenseAmount,
+      type: 'expense' as const,
+      accountId: expenseAccountId,
+      accountName: account.name,
+      locationId: locationIdResolved,
+      locationName: location?.name || 'Central',
+      category: expenseCategory,
+      description: expenseDescription,
+      timestamp: nowTs,
+      createdBy: profile?.id || 'anonymous',
+      createdByName: profile?.name || user?.email || 'Staff',
+      accountBalance: newBalance
+    };
 
     try {
-      const transRef = await addDoc(collection(db, 'financialTransactions'), {
-        amount: expenseAmount,
-        type: 'expense',
-        accountId: expenseAccountId,
-        accountName: account.name,
-        locationId: locationIdResolved,
-        locationName: location?.name || 'Central',
-        category: expenseCategory,
-        description: expenseDescription,
-        timestamp: Timestamp.now(),
-        createdBy: profile?.id || 'anonymous',
-        createdByName: profile?.name || user?.email || 'Staff',
-        accountBalance: newBalance
-      });
-
-      await updateDoc(doc(db, 'accounts', expenseAccountId), {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'financialTransactions', transId), txPayload);
+      batch.update(doc(db, 'accounts', expenseAccountId), {
         balance: increment(-expenseAmount),
-        lastUpdated: Timestamp.now()
+        lastUpdated: nowTs
       });
 
-      await logAction(
-        profile, 
-        'MANUAL_TRANSACTION', 
-        `Expense: ${expenseDescription} (${settings.currency}${expenseAmount}) on ${account.name}`, 
-        transRef.id, 
-        'transaction'
-      );
+      const steps: SyncOperationStep[] = [
+        { kind: 'set', collection: 'financialTransactions', docId: transId, data: txPayload },
+        {
+          kind: 'update',
+          collection: 'accounts',
+          docId: expenseAccountId,
+          data: { balance: fsIncrement(-expenseAmount), lastUpdated: nowTs },
+        },
+      ];
+
+      let queuedOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `expense_${transId}`,
+          txType: 'expense',
+          mode: 'batch',
+          title: `Expense • ${expenseCategory}`,
+          summary: expenseDescription || `Paid via ${account.name}`,
+          amount: expenseAmount,
+          locationId: locationIdResolved,
+          locationName: location?.name || 'Central',
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || user?.email || 'Staff',
+          steps,
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
+      }
+
+      if (!queuedOffline) {
+        await logAction(
+          profile, 
+          'MANUAL_TRANSACTION', 
+          `Expense: ${expenseDescription} (${settings.currency}${expenseAmount}) on ${account.name}`, 
+          transId, 
+          'transaction'
+        );
+      }
 
       const newExpDoc: Transaction = {
-        id: transRef.id,
-        amount: expenseAmount,
-        type: 'expense',
-        accountId: expenseAccountId,
-        accountName: account.name,
-        locationId: locationIdResolved,
-        locationName: location?.name || 'Central',
-        category: expenseCategory,
-        description: expenseDescription,
-        timestamp: Timestamp.now(),
-        createdBy: profile?.id || 'anonymous',
-        createdByName: profile?.name || user?.email || 'Staff',
-        accountBalance: newBalance,
+        id: transId,
+        ...txPayload,
       };
       const todayStr = getTodayStr();
       if (activeRange && activeRange.startDate <= todayStr && activeRange.endDate >= todayStr) {
@@ -410,7 +446,11 @@ export const ExpensesTab: React.FC<ExpensesTabProps> = ({
         });
       }
 
-      toast.success('Expense recorded successfully!');
+      if (queuedOffline) {
+        toast.warning('Expense saved locally — will auto-sync when database refreshes.');
+      } else {
+        toast.success('Expense recorded successfully!');
+      }
       
       // Reset expense form
       setExpenseAmount(0);

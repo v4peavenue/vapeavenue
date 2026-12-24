@@ -62,6 +62,13 @@ import {
   setCachedReport,
   clearReportCache,
 } from '@/lib/reportCache';
+import {
+  enqueueTransaction,
+  fsServerTimestamp,
+  generateFirestoreDocId,
+  isQuotaError,
+  isQuotaOrNetworkError,
+} from '@/lib/syncQueue';
 import { useAuth } from '@/contexts/AuthContext';
 import { useLocations } from '@/contexts/LocationContext';
 import { useSettings } from '@/contexts/SettingsContext';
@@ -1033,22 +1040,49 @@ export const Attendance: React.FC = () => {
     try {
       const location = locations.find(l => l.id === selectedLocationId);
       const todayStr = format(new Date(), 'yyyy-MM-dd');
+      const nowIso = new Date().toISOString();
+      const attId = generateFirestoreDocId('attendance');
       
       const attendanceData = {
         userId: profile.id,
         userName: profile.name || 'Staff',
         date: todayStr,
         timeIn: serverTimestamp(),
-        timeInBackup: new Date().toISOString(),
+        timeInBackup: nowIso,
         timeOut: null,
         locationId: selectedLocationId,
         locationName: location?.name || 'Unknown',
         notes: ''
       };
 
-      await addDoc(collection(db, 'attendance'), attendanceData);
-      toast.success('Successfully timed in!');
-      await logAction(profile, 'TIME_IN', `Timed in at ${location?.name}`);
+      try {
+        await setDoc(doc(db, 'attendance', attId), attendanceData);
+        toast.success('Successfully timed in!');
+        await logAction(profile, 'TIME_IN', `Timed in at ${location?.name}`);
+      } catch (writeErr: any) {
+        if (!isQuotaOrNetworkError(writeErr)) throw writeErr;
+        await enqueueTransaction({
+          id: `att_in_${attId}`,
+          txType: 'attendance_in',
+          mode: 'batch',
+          title: `Clock In • ${profile.name || 'Staff'}`,
+          summary: `${todayStr} at ${location?.name || 'Branch'}`,
+          locationId: selectedLocationId,
+          locationName: location?.name || null,
+          createdBy: profile.id,
+          createdByName: profile.name || 'Staff',
+          steps: [{
+            kind: 'set',
+            collection: 'attendance',
+            docId: attId,
+            data: { ...attendanceData, timeIn: Timestamp.now() },
+          }],
+          lastError: isQuotaError(writeErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        toast.warning('Clock-in saved locally — will auto-sync when database refreshes.');
+      }
     } catch (error) {
       console.error('Error timing in:', error);
       toast.error('Failed to time in');
@@ -1060,12 +1094,38 @@ export const Attendance: React.FC = () => {
 
     try {
       const docRef = doc(db, 'attendance', currentUserAttendance.id);
-      await updateDoc(docRef, {
-        timeOut: serverTimestamp(),
-        timeOutBackup: new Date().toISOString()
-      });
-      toast.success('Successfully timed out!');
-      await logAction(profile, 'TIME_OUT', `Timed out from ${currentUserAttendance.locationName}`);
+      const nowIso = new Date().toISOString();
+      try {
+        await updateDoc(docRef, {
+          timeOut: serverTimestamp(),
+          timeOutBackup: nowIso
+        });
+        toast.success('Successfully timed out!');
+        await logAction(profile, 'TIME_OUT', `Timed out from ${currentUserAttendance.locationName}`);
+      } catch (writeErr: any) {
+        if (!isQuotaOrNetworkError(writeErr)) throw writeErr;
+        await enqueueTransaction({
+          id: `att_out_${currentUserAttendance.id}`,
+          txType: 'attendance_out',
+          mode: 'batch',
+          title: `Clock Out • ${profile.name || 'Staff'}`,
+          summary: `Out from ${currentUserAttendance.locationName || 'Branch'}`,
+          locationId: currentUserAttendance.locationId || null,
+          locationName: currentUserAttendance.locationName || null,
+          createdBy: profile.id,
+          createdByName: profile.name || 'Staff',
+          steps: [{
+            kind: 'update',
+            collection: 'attendance',
+            docId: currentUserAttendance.id,
+            data: { timeOut: Timestamp.now(), timeOutBackup: nowIso },
+          }],
+          lastError: isQuotaError(writeErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        toast.warning('Clock-out saved locally — will auto-sync when database refreshes.');
+      }
     } catch (error) {
       console.error('Error timing out:', error);
       toast.error('Failed to time out');
@@ -1450,17 +1510,51 @@ export const Attendance: React.FC = () => {
         } : {})
       };
 
-      await addDoc(collection(db, 'attendanceRequests'), requestData);
+      const reqId = generateFirestoreDocId('attendanceRequests');
+      const nowTs = Timestamp.now();
+      let queuedOffline = false;
+      try {
+        await setDoc(doc(db, 'attendanceRequests', reqId), requestData);
 
-      if (initialStatus === 'approved') {
-        await executeApprovedRequestActions({
-          ...requestData,
-          startDate: newRequest.startDate || format(new Date(), 'yyyy-MM-dd'),
-          type: newRequest.type || 'leave'
-        } as any);
+        if (initialStatus === 'approved') {
+          await executeApprovedRequestActions({
+            ...requestData,
+            startDate: newRequest.startDate || format(new Date(), 'yyyy-MM-dd'),
+            type: newRequest.type || 'leave'
+          } as any);
+        }
+      } catch (writeErr: any) {
+        if (!isQuotaOrNetworkError(writeErr)) throw writeErr;
+        await enqueueTransaction({
+          id: `att_req_${reqId}`,
+          txType: 'attendance_request',
+          mode: 'batch',
+          title: `Attendance Request • ${newRequest.type}`,
+          summary: `${targetUserName}: ${newRequest.reason}`,
+          createdBy: profile.id,
+          createdByName: profile.name || profile.email,
+          steps: [{
+            kind: 'set',
+            collection: 'attendanceRequests',
+            docId: reqId,
+            data: {
+              ...requestData,
+              createdAt: nowTs,
+              ...(initialStatus === 'approved' ? { reviewedAt: nowTs } : {}),
+            },
+          }],
+          lastError: isQuotaError(writeErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
       }
 
-      toast.success(initialStatus === 'approved' ? 'Request submitted and approved successfully' : 'Request submitted successfully');
+      if (queuedOffline) {
+        toast.warning('Request saved locally — will auto-sync when database refreshes.');
+      } else {
+        toast.success(initialStatus === 'approved' ? 'Request submitted and approved successfully' : 'Request submitted successfully');
+      }
       setIsRequestDialogOpen(false);
       setNewRequest({
         type: 'leave',
@@ -1469,7 +1563,9 @@ export const Attendance: React.FC = () => {
         userId: profile.id,
         reason: ''
       });
-      await logAction(profile, 'REQUEST_SUBMITTED', `Submitted a ${newRequest.type} request for ${targetUserName}`);
+      if (!queuedOffline) {
+        await logAction(profile, 'REQUEST_SUBMITTED', `Submitted a ${newRequest.type} request for ${targetUserName}`);
+      }
     } catch (error) {
       console.error('Error submitting request:', error);
       toast.error('Failed to submit request');

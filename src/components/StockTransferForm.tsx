@@ -33,7 +33,7 @@ import {
 } from '@/components/ui/select';
 import { Product, Location, StockTransferItem } from '@/types';
 import { db } from '@/lib/firebase';
-import { doc, updateDoc, collection, addDoc, Timestamp, arrayUnion, increment } from 'firebase/firestore';
+import { doc, updateDoc, collection, addDoc, Timestamp, arrayUnion, increment, writeBatch } from 'firebase/firestore';
 import { useAuth } from '@/contexts/AuthContext';
 import { logAction } from '@/lib/audit';
 import { toast } from 'sonner';
@@ -43,6 +43,15 @@ import { Separator } from '@/components/ui/separator';
 import { SearchableProductSelect } from './SearchableProductSelect';
 import { useFormDraft } from '@/hooks/useFormDraft';
 import { DraftStatusBanner } from '@/components/DraftStatusBanner';
+import {
+  enqueueTransaction,
+  fsArrayUnion,
+  fsIncrement,
+  generateFirestoreDocId,
+  isQuotaError,
+  isQuotaOrNetworkError,
+  SyncOperationStep,
+} from '@/lib/syncQueue';
 
 interface StockTransferFormProps {
   isOpen: boolean;
@@ -262,21 +271,34 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
         };
       });
 
-      // 2. Atomically update all products in Firestore
-      await Promise.all(
-        data.items.map(item => {
-          const productRef = doc(db, 'products', item.productId);
-          const qty = Number(item.quantity);
-          return updateDoc(productRef, {
-            [`stocks.${data.fromLocationId}`]: increment(-qty),
-            [`stocks.${data.toLocationId}`]: increment(qty),
-            locationIds: arrayUnion(data.toLocationId),
-            updatedAt: Timestamp.now()
-          });
-        })
-      );
+      // 2. Atomically update all products and record stock transfer
+      const nowTs = Timestamp.now();
+      const transferId = generateFirestoreDocId('stockTransfers');
+      const batch = writeBatch(db);
+      const steps: SyncOperationStep[] = [];
 
-      // 3. Record transfer record in stockTransfers collection
+      for (const item of data.items) {
+        const productRef = doc(db, 'products', item.productId);
+        const qty = Number(item.quantity);
+        batch.update(productRef, {
+          [`stocks.${data.fromLocationId}`]: increment(-qty),
+          [`stocks.${data.toLocationId}`]: increment(qty),
+          locationIds: arrayUnion(data.toLocationId),
+          updatedAt: nowTs
+        });
+        steps.push({
+          kind: 'update',
+          collection: 'products',
+          docId: item.productId,
+          data: {
+            [`stocks.${data.fromLocationId}`]: fsIncrement(-qty),
+            [`stocks.${data.toLocationId}`]: fsIncrement(qty),
+            locationIds: fsArrayUnion(data.toLocationId),
+            updatedAt: nowTs
+          }
+        });
+      }
+
       const transferRecord = {
         transferNumber: data.transferNumber || `TR-${Date.now().toString().slice(-6)}`,
         fromLocationId: data.fromLocationId,
@@ -288,22 +310,51 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
         reason: data.reason || 'Branch stock replenishment',
         transferredBy: user.uid,
         transferredByName: profile.name || user.email || 'Unknown',
-        timestamp: Timestamp.now()
+        timestamp: nowTs
       };
 
-      const docRef = await addDoc(collection(db, 'stockTransfers'), transferRecord);
+      batch.set(doc(db, 'stockTransfers', transferId), transferRecord);
+      steps.push({ kind: 'set', collection: 'stockTransfers', docId: transferId, data: transferRecord });
 
-      // 4. Log audit trail
-      await logAction(
-        profile, 
-        'STOCK_TRANSFER', 
-        `Transferred ${totalUnits} units (${transferItems.length} products) from ${fromLocation?.name} to ${toLocation?.name} [${transferRecord.transferNumber}]`,
-        docRef.id,
-        'stockTransfer'
-      );
+      let queuedOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `stock_transfer_${transferId}`,
+          txType: 'stock_transfer',
+          mode: 'batch',
+          title: `Stock Transfer #${transferRecord.transferNumber}`,
+          summary: `${fromLocation?.name || 'Source'} → ${toLocation?.name || 'Dest'} (${totalUnits} units, ${transferItems.length} item(s))`,
+          locationId: data.fromLocationId,
+          locationName: fromLocation?.name || null,
+          createdBy: user.uid,
+          createdByName: profile.name || user.email || 'Staff',
+          steps,
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
+      }
+
+      if (!queuedOffline) {
+        await logAction(
+          profile, 
+          'STOCK_TRANSFER', 
+          `Transferred ${totalUnits} units (${transferItems.length} products) from ${fromLocation?.name} to ${toLocation?.name} [${transferRecord.transferNumber}]`,
+          transferId,
+          'stockTransfer'
+        );
+      }
 
       toast.dismiss(toastId);
-      toast.success(`Successfully transferred ${totalUnits} unit(s) across ${transferItems.length} product(s)!`);
+      if (queuedOffline) {
+        toast.warning('Stock transfer saved locally — will auto-sync when database refreshes.');
+      } else {
+        toast.success(`Successfully transferred ${totalUnits} unit(s) across ${transferItems.length} product(s)!`);
+      }
       clearDraft();
       reset();
       onClose();

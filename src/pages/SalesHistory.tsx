@@ -52,6 +52,14 @@ import { useLocations } from '@/contexts/LocationContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { Sale, PriceTier, PaymentOption } from '@/types';
 import { authoritativeVoidSale } from '@/lib/inventory';
+import {
+  enqueueTransaction,
+  fsIncrement,
+  generateFirestoreDocId,
+  isQuotaError,
+  isQuotaOrNetworkError,
+  SyncOperationStep,
+} from '@/lib/syncQueue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { logAction } from '@/lib/audit';
@@ -1015,6 +1023,8 @@ export const SalesHistory: React.FC = () => {
 
         // Process each payment split
         const createdApprovalTx: any[] = [];
+        const approveSteps: SyncOperationStep[] = [];
+        const approveNow = Timestamp.now();
         for (const split of splitsToProcess) {
           const account = accounts.find(a => 
             a.id === split.methodId || 
@@ -1028,7 +1038,13 @@ export const SalesHistory: React.FC = () => {
           const accountRef = doc(db, 'accounts', targetAccountId);
           batch.update(accountRef, {
             balance: increment(split.amount),
-            lastUpdated: Timestamp.now()
+            lastUpdated: approveNow
+          });
+          approveSteps.push({
+            kind: 'update',
+            collection: 'accounts',
+            docId: targetAccountId,
+            data: { balance: fsIncrement(split.amount), lastUpdated: approveNow },
           });
 
           // Create financial transaction record
@@ -1046,12 +1062,18 @@ export const SalesHistory: React.FC = () => {
               : `Approved Sale Promo #${(sale.id || '').substring(0, 8)}: ${sale.customerDetails?.name || 'Walk-In'}`,
             reference: split.reference || sale.id,
             saleId: sale.id,
-            timestamp: Timestamp.now(),
+            timestamp: approveNow,
             createdBy: profile?.id || 'anonymous',
             createdByName: profile?.name || 'Staff',
             accountBalance: newBalance
           };
           batch.set(transRef, finPayload);
+          approveSteps.push({
+            kind: 'set',
+            collection: 'financialTransactions',
+            docId: transRef.id,
+            data: finPayload,
+          });
           createdApprovalTx.push({ id: transRef.id, ...finPayload });
         }
 
@@ -1059,22 +1081,50 @@ export const SalesHistory: React.FC = () => {
         const isPromo = sale.status === 'pending_promo_approval';
         const updateData: any = {
           status: nextStatus,
-          updatedAt: Timestamp.now()
+          updatedAt: approveNow
         };
 
         if (isPromo) {
           updateData.promoApprovedBy = profile?.name || 'Administrator';
           updateData.promoApprovedById = profile?.id || 'admin';
-          updateData.promoApprovedAt = Timestamp.now();
+          updateData.promoApprovedAt = approveNow;
         } else {
           updateData.totalApprovedBy = profile?.name || 'Administrator';
           updateData.totalApprovedById = profile?.id || 'admin';
-          updateData.totalApprovedAt = Timestamp.now();
+          updateData.totalApprovedAt = approveNow;
         }
 
         batch.update(saleRef, updateData);
+        approveSteps.push({
+          kind: 'update',
+          collection: 'sales',
+          docId: sale.id,
+          data: updateData,
+        });
 
-        await batch.commit();
+        let queuedOffline = false;
+        try {
+          await batch.commit();
+        } catch (commitErr: any) {
+          if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+          await enqueueTransaction({
+            id: `approve_sale_${sale.id}`,
+            txType: 'approve_sale',
+            mode: 'batch',
+            title: `${isPromo ? 'Approve Promo' : 'Approve Total'} #${(sale.id || '').substring(0, 8)}`,
+            summary: `${sale.customerDetails?.name || 'Walk-In'} (${nextStatus})`,
+            amount: Number(sale.total || 0),
+            locationId: sale.locationId || null,
+            locationName: locations.find(l => l.id === sale.locationId)?.name || null,
+            createdBy: profile?.id || 'anonymous',
+            createdByName: profile?.name || 'Staff',
+            steps: approveSteps,
+            lastError: isQuotaError(commitErr)
+              ? 'Database daily limit reached. Will auto-sync when refreshed.'
+              : 'Saved while offline. Will auto-sync when reconnected.',
+          });
+          queuedOffline = true;
+        }
 
         updateSaleInSalesHistoryCache(sale.id, updateData, createdApprovalTx, sale.locationId).catch(() => {});
         setSales(prev => prev.map(s => s.id === sale.id ? { ...s, ...updateData } : s));
@@ -1082,6 +1132,77 @@ export const SalesHistory: React.FC = () => {
           setRawFinancialTransactions(prev => [...createdApprovalTx, ...prev]);
         }
 
+        if (!queuedOffline) {
+          await logAction(
+            profile, 
+            isPromo ? 'APPROVE_PROMO_SALE' : 'APPROVE_TOTAL_SALE', 
+            isPromo 
+              ? `Approved promo for sale ${sale.id} with code ${sale.promoCode}`
+              : `Approved edited total of ${settings.currency}${sale.total.toFixed(2)} for sale ${sale.id}`, 
+            sale.id, 
+            'sale'
+          );
+        }
+
+        if (queuedOffline) {
+          toast.warning('Approval saved locally — will auto-sync when database refreshes.');
+        } else {
+          toast.success(isPromo 
+            ? `Promo code approved successfully for sale #${(sale.id || '').substring(0, 8)}`
+            : `Edited total approved successfully for sale #${(sale.id || '').substring(0, 8)}`
+          );
+        }
+        return;
+      }
+
+      // Update the sale document status and record approval details (pending payment case)
+      const isPromo = sale.status === 'pending_promo_approval';
+      const approvePendingNow = Timestamp.now();
+      const updateData: any = {
+        status: nextStatus,
+        updatedAt: approvePendingNow
+      };
+
+      if (isPromo) {
+        updateData.promoApprovedBy = profile?.name || 'Administrator';
+        updateData.promoApprovedById = profile?.id || 'admin';
+        updateData.promoApprovedAt = approvePendingNow;
+      } else {
+        updateData.totalApprovedBy = profile?.name || 'Administrator';
+        updateData.totalApprovedById = profile?.id || 'admin';
+        updateData.totalApprovedAt = approvePendingNow;
+      }
+
+      batch.update(saleRef, updateData);
+
+      let queuedPendingOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `approve_sale_${sale.id}`,
+          txType: 'approve_sale',
+          mode: 'batch',
+          title: `${isPromo ? 'Approve Promo' : 'Approve Total'} #${(sale.id || '').substring(0, 8)}`,
+          summary: `${sale.customerDetails?.name || 'Walk-In'} (pending payment)`,
+          amount: Number(sale.total || 0),
+          locationId: sale.locationId || null,
+          locationName: locations.find(l => l.id === sale.locationId)?.name || null,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+          steps: [{ kind: 'update', collection: 'sales', docId: sale.id, data: updateData }],
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedPendingOffline = true;
+      }
+
+      updateSaleInSalesHistoryCache(sale.id, updateData, [], sale.locationId).catch(() => {});
+      setSales(prev => prev.map(s => s.id === sale.id ? { ...s, ...updateData } : s));
+
+      if (!queuedPendingOffline) {
         await logAction(
           profile, 
           isPromo ? 'APPROVE_PROMO_SALE' : 'APPROVE_TOTAL_SALE', 
@@ -1091,52 +1212,16 @@ export const SalesHistory: React.FC = () => {
           sale.id, 
           'sale'
         );
+      }
 
+      if (queuedPendingOffline) {
+        toast.warning('Approval saved locally — will auto-sync when database refreshes.');
+      } else {
         toast.success(isPromo 
           ? `Promo code approved successfully for sale #${(sale.id || '').substring(0, 8)}`
           : `Edited total approved successfully for sale #${(sale.id || '').substring(0, 8)}`
         );
-        return;
       }
-
-      // Update the sale document status and record approval details (pending payment case)
-      const isPromo = sale.status === 'pending_promo_approval';
-      const updateData: any = {
-        status: nextStatus,
-        updatedAt: Timestamp.now()
-      };
-
-      if (isPromo) {
-        updateData.promoApprovedBy = profile?.name || 'Administrator';
-        updateData.promoApprovedById = profile?.id || 'admin';
-        updateData.promoApprovedAt = Timestamp.now();
-      } else {
-        updateData.totalApprovedBy = profile?.name || 'Administrator';
-        updateData.totalApprovedById = profile?.id || 'admin';
-        updateData.totalApprovedAt = Timestamp.now();
-      }
-
-      batch.update(saleRef, updateData);
-
-      await batch.commit();
-
-      updateSaleInSalesHistoryCache(sale.id, updateData, [], sale.locationId).catch(() => {});
-      setSales(prev => prev.map(s => s.id === sale.id ? { ...s, ...updateData } : s));
-
-      await logAction(
-        profile, 
-        isPromo ? 'APPROVE_PROMO_SALE' : 'APPROVE_TOTAL_SALE', 
-        isPromo 
-          ? `Approved promo for sale ${sale.id} with code ${sale.promoCode}`
-          : `Approved edited total of ${settings.currency}${sale.total.toFixed(2)} for sale ${sale.id}`, 
-        sale.id, 
-        'sale'
-      );
-
-      toast.success(isPromo 
-        ? `Promo code approved successfully for sale #${(sale.id || '').substring(0, 8)}`
-        : `Edited total approved successfully for sale #${(sale.id || '').substring(0, 8)}`
-      );
     } catch (error) {
       console.error("Error approving promo sale:", error);
       toast.error('Failed to approve promo sale. Please inspect your database connection.');
@@ -1184,6 +1269,35 @@ export const SalesHistory: React.FC = () => {
       setSaleToVoid(null);
       setSelectedSale(null);
     } catch (error: any) {
+      if (isQuotaOrNetworkError(error)) {
+        await enqueueTransaction({
+          id: `void_sale_${saleToVoid.id}`,
+          txType: 'void_sale',
+          mode: 'live_action',
+          title: `Void Sale #${(saleToVoid.id || '').substring(0, 8)}`,
+          summary: `Refund from ${account.name} (${saleToVoid.customerDetails?.name || 'Walk-In'}) • Will run live stock check`,
+          amount: Number(saleToVoid.total || 0),
+          locationId: saleToVoid.locationId || null,
+          locationName: locations.find(l => l.id === saleToVoid.locationId)?.name || null,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+          actionPayload: {
+            saleToVoid,
+            voidAccountId,
+            profile,
+            locations,
+            accounts,
+          },
+          lastError: isQuotaError(error)
+            ? 'Queued safely — requires live read to avoid double-restoring stock.'
+            : 'Saved while offline — will execute with live check when online.',
+        });
+        toast.warning('Void queued locally — will apply once database live reads refresh.');
+        setIsVoidDialogOpen(false);
+        setSaleToVoid(null);
+        setSelectedSale(null);
+        return;
+      }
       console.error("Error voiding sale:", error);
       toast.error(error?.message || 'Failed to void sale. Please inspect your database connection.');
       handleFirestoreError(error, OperationType.UPDATE, 'sales');
@@ -1308,7 +1422,37 @@ export const SalesHistory: React.FC = () => {
       setIsReverseDialogOpen(false);
       setReturnToReverse(null);
       setSelectedReturn(null);
-    } catch (error) {
+    } catch (error: any) {
+      if (isQuotaOrNetworkError(error)) {
+        await enqueueTransaction({
+          id: `reverse_return_${returnToReverse.id}`,
+          txType: 'reverse_return',
+          mode: 'live_action',
+          title: `Reverse Return #${(returnToReverse.id || '').substring(0, 8)}`,
+          summary: `Sale #${(returnToReverse.originalSaleId || '').substring(0, 8)} • Will run live stock check`,
+          amount: Number(returnToReverse.totalRefund || 0),
+          locationId: returnToReverse.locationId || null,
+          locationName: locations.find(l => l.id === returnToReverse.locationId)?.name || null,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+          actionPayload: {
+            returnId: returnToReverse.id,
+            reverseAccountId: reverseAccountId || null,
+            reverseAccountName: account?.name || null,
+            locationName: locations.find(l => l.id === returnToReverse.locationId)?.name || null,
+            profileId: profile?.id || 'anonymous',
+            profileName: profile?.name || 'Staff',
+          },
+          lastError: isQuotaError(error)
+            ? 'Queued safely — requires live read before reversing return.'
+            : 'Saved while offline — will execute when online.',
+        });
+        toast.warning('Return reversal queued locally — will execute once database refreshes.');
+        setIsReverseDialogOpen(false);
+        setReturnToReverse(null);
+        setSelectedReturn(null);
+        return;
+      }
       console.error("Error reversing return:", error);
       toast.error('Failed to reverse return transaction.');
     } finally {
@@ -1534,12 +1678,22 @@ export const SalesHistory: React.FC = () => {
         }];
       }
 
-      // Update sale
-      batch.update(saleRef, {
-        status: 'completed',
+      const paidNow = Timestamp.now();
+      const paidSteps: SyncOperationStep[] = [];
+      const paidUpdateFields = {
+        status: 'completed' as const,
         paymentMethod: finalPaymentMethod,
         paymentSplits: finalSplits,
-        updatedAt: Timestamp.now()
+        updatedAt: paidNow
+      };
+
+      // Update sale
+      batch.update(saleRef, paidUpdateFields);
+      paidSteps.push({
+        kind: 'update',
+        collection: 'sales',
+        docId: selectedSale.id,
+        data: paidUpdateFields,
       });
 
       // Update financial accounts
@@ -1558,7 +1712,13 @@ export const SalesHistory: React.FC = () => {
           const accountRef = doc(db, 'accounts', targetAccountId);
           batch.update(accountRef, {
             balance: increment(split.amount),
-            lastUpdated: Timestamp.now()
+            lastUpdated: paidNow
+          });
+          paidSteps.push({
+            kind: 'update',
+            collection: 'accounts',
+            docId: targetAccountId,
+            data: { balance: fsIncrement(split.amount), lastUpdated: paidNow },
           });
 
           // Create financial transaction record
@@ -1576,31 +1736,60 @@ export const SalesHistory: React.FC = () => {
               : `Sale Payment #${(selectedSale.id || '').substring(0, 8)}: ${selectedSale.customerDetails?.name || 'Walk-In'}`,
             reference: split.reference || selectedSale.id,
             saleId: selectedSale.id,
-            timestamp: Timestamp.now(),
+            timestamp: paidNow,
             createdBy: profile?.id || 'anonymous',
             createdByName: profile?.name || 'Staff',
             accountBalance: newBalance
           };
           batch.set(transRef, finPayload);
+          paidSteps.push({
+            kind: 'set',
+            collection: 'financialTransactions',
+            docId: transRef.id,
+            data: finPayload,
+          });
           createdPaidTx.push({ id: transRef.id, ...finPayload });
         }
       }
 
-      await batch.commit();
-      const paidPatch = {
-        status: 'completed' as const,
-        paymentMethod: finalPaymentMethod,
-        paymentSplits: finalSplits,
-        updatedAt: Timestamp.now()
-      };
-      updateSaleInSalesHistoryCache(selectedSale.id, paidPatch, createdPaidTx, selectedSale.locationId).catch(() => {});
-      setSales(prev => prev.map(s => s.id === selectedSale.id ? { ...s, ...paidPatch } : s));
+      let queuedPaidOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `mark_paid_${selectedSale.id}`,
+          txType: 'mark_sale_paid',
+          mode: 'batch',
+          title: `Mark Paid #${(selectedSale.id || '').substring(0, 8)}`,
+          summary: `${selectedSale.customerDetails?.name || 'Walk-In'} via ${isSplitPayment ? 'Split' : finalSplits[0]?.methodName || 'Payment'}`,
+          amount: Number(selectedSale.total || 0),
+          locationId: selectedSale.locationId || null,
+          locationName: locations.find(l => l.id === selectedSale.locationId)?.name || null,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+          steps: paidSteps,
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedPaidOffline = true;
+      }
+
+      updateSaleInSalesHistoryCache(selectedSale.id, paidUpdateFields, createdPaidTx, selectedSale.locationId).catch(() => {});
+      setSales(prev => prev.map(s => s.id === selectedSale.id ? { ...s, ...paidUpdateFields } : s));
       if (createdPaidTx.length > 0) {
         setRawFinancialTransactions(prev => [...createdPaidTx, ...prev]);
       }
-      await logAction(profile, 'MARK_SALE_PAID', `Marked sale ${selectedSale.id} as paid via ${isSplitPayment ? 'split' : finalSplits[0].methodName}`, selectedSale.id, 'sale');
+      if (!queuedPaidOffline) {
+        await logAction(profile, 'MARK_SALE_PAID', `Marked sale ${selectedSale.id} as paid via ${isSplitPayment ? 'split' : finalSplits[0].methodName}`, selectedSale.id, 'sale');
+      }
       
-      toast.success('Sale marked as paid');
+      if (queuedPaidOffline) {
+        toast.warning('Payment saved locally — will auto-sync when database refreshes.');
+      } else {
+        toast.success('Sale marked as paid');
+      }
       setIsPaymentDialogOpen(false);
       setSelectedSale(null);
     } catch (error) {

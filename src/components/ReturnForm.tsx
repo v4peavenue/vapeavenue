@@ -23,11 +23,19 @@ import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
 import { RefreshCcw, Undo2, AlertCircle, Save } from 'lucide-react';
 import { db } from '@/lib/firebase';
-import { collection, addDoc, updateDoc, doc, increment, Timestamp, onSnapshot, setDoc } from 'firebase/firestore';
+import { collection, addDoc, updateDoc, doc, increment, Timestamp, onSnapshot, setDoc, writeBatch } from 'firebase/firestore';
 import { toast } from 'sonner';
 import { useAuth } from '@/contexts/AuthContext';
 import { logAction } from '@/lib/audit';
 import { useFormDraft } from '@/hooks/useFormDraft';
+import {
+  enqueueTransaction,
+  fsIncrement,
+  generateFirestoreDocId,
+  isQuotaError,
+  isQuotaOrNetworkError,
+  SyncOperationStep,
+} from '@/lib/syncQueue';
 
 interface ReturnFormProps {
   isOpen: boolean;
@@ -179,6 +187,10 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
         }
       }
 
+      const returnId = generateFirestoreDocId('returnTransactions');
+      const nowTs = Timestamp.now();
+      const returnTs = Timestamp.fromDate(new Date(returnDate));
+
       const returnData: Omit<ReturnTransaction, 'id'> = {
         originalSaleId: sale.id,
         items: returnItems,
@@ -186,14 +198,11 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
         staffId: profile?.id || 'anonymous',
         staffName: profile?.name || 'Staff',
         locationId: sale.locationId,
-        timestamp: Timestamp.fromDate(new Date(returnDate)), // Save as selected date/time
+        timestamp: returnTs, // Save as selected date/time
         reason: overallReason,
         ...(hasRefund && refundMethod ? { refundMethod } : {}),
         ...(hasRefund && refundAccountId ? { refundAccountId } : {})
       };
-
-      // 1. Save return transaction
-      const returnRef = await addDoc(collection(db, 'returnTransactions'), returnData);
 
       // 2. Calculate updated items list for the sale keeping track of returnedQuantity
       const updatedSaleItems = sale.items.map(item => {
@@ -208,52 +217,50 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
         return item;
       });
 
-      // If all items and their quantities have been returned, status becomes 'returned'
-      // Otherwise, status is 'partially_returned'
       const allReturned = updatedSaleItems.every(item => (item.returnedQuantity || 0) >= item.quantity);
       const saleStatus = allReturned ? 'returned' : 'partially_returned';
 
-      const saleRef = doc(db, 'sales', sale.id);
-      await updateDoc(saleRef, {
+      // Build atomic writeBatch + identical serializable syncQueue steps
+      const batch = writeBatch(db);
+      const steps: SyncOperationStep[] = [];
+
+      batch.set(doc(db, 'returnTransactions', returnId), returnData);
+      steps.push({ kind: 'set', collection: 'returnTransactions', docId: returnId, data: returnData });
+
+      const saleUpdate = {
         status: saleStatus,
         items: updatedSaleItems,
-        updatedAt: Timestamp.now()
-      });
-      
-      // 3. Update stock and log each item
+        updatedAt: nowTs
+      };
+      batch.update(doc(db, 'sales', sale.id), saleUpdate);
+      steps.push({ kind: 'update', collection: 'sales', docId: sale.id, data: saleUpdate });
+
       for (const item of returnItems) {
         const selection = selectedItems[item.productId];
-        
         if (selection.restock) {
-          const productRef = doc(db, 'products', item.productId);
-          await updateDoc(productRef, {
+          batch.update(doc(db, 'products', item.productId), {
             stock: increment(item.quantity),
             [`stocks.${sale.locationId}`]: increment(item.quantity),
-            updatedAt: Timestamp.now()
+            updatedAt: nowTs
+          });
+          steps.push({
+            kind: 'update',
+            collection: 'products',
+            docId: item.productId,
+            data: {
+              stock: fsIncrement(item.quantity),
+              [`stocks.${sale.locationId}`]: fsIncrement(item.quantity),
+              updatedAt: nowTs
+            }
           });
         }
-
-        await logAction(
-          profile, 
-          item.returnType === 'return' ? 'ITEM_RETURN' : 'ITEM_REPLACEMENT',
-          `${item.returnType === 'return' ? 'Returned' : 'Replaced'} ${item.quantity}x ${item.name} from Sale #${sale.id.slice(-6)}. Reason: ${item.reason}`,
-          item.productId,
-          'product'
-        );
       }
 
-      await logAction(
-        profile,
-        'RETURN_TRANSACTION',
-        `Processed ${returnData.items.length} items for ${returnData.totalRefund > 0 ? 'refund and/or ' : ''}replacement from Sale #${sale.id.slice(-6)}`,
-        returnRef.id,
-        'return'
-      );
-
       // 4. Update financial account balance if refunding
+      let resolvedAccountId: string | null = null;
       if (hasRefund && refundAccountId) {
         let targetAccount = accounts.find(a => a.id === refundAccountId);
-        let resolvedAccountId = refundAccountId;
+        resolvedAccountId = refundAccountId;
 
         if (!targetAccount) {
           const paymentOption = paymentOptions.find(o => o.id === refundAccountId);
@@ -264,13 +271,14 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
           if (targetAccount) {
             resolvedAccountId = targetAccount.id;
           } else {
-            // Create the account document dynamically!
-            await setDoc(doc(db, 'accounts', refundAccountId), {
+            const newAccData = {
               name: paymentOptionName,
               type: paymentOptionType,
               balance: 0,
-              lastUpdated: Timestamp.now()
-            });
+              lastUpdated: nowTs
+            };
+            batch.set(doc(db, 'accounts', refundAccountId), newAccData, { merge: true });
+            steps.push({ kind: 'set', collection: 'accounts', docId: refundAccountId, data: newAccData, merge: true });
             targetAccount = {
               id: refundAccountId,
               name: paymentOptionName,
@@ -283,14 +291,19 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
         const currentBalance = targetAccount?.balance || 0;
         const newBalance = currentBalance - totalRefund;
 
-        const accountRef = doc(db, 'accounts', resolvedAccountId);
-        await updateDoc(accountRef, {
+        batch.update(doc(db, 'accounts', resolvedAccountId), {
           balance: increment(-totalRefund),
-          lastUpdated: Timestamp.now()
+          lastUpdated: nowTs
+        });
+        steps.push({
+          kind: 'update',
+          collection: 'accounts',
+          docId: resolvedAccountId,
+          data: { balance: fsIncrement(-totalRefund), lastUpdated: nowTs }
         });
 
-        // Create financial transaction record
-        await addDoc(collection(db, 'financialTransactions'), {
+        const finId = generateFirestoreDocId('financialTransactions');
+        const finPayload = {
           amount: totalRefund,
           type: 'expense',
           accountId: resolvedAccountId,
@@ -299,17 +312,67 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
           locationName: null,
           category: 'Sales Return',
           description: `Refund for Sale #${sale.id.slice(-6)}`,
-          timestamp: Timestamp.fromDate(new Date(returnDate)), // Save as selected date/time
+          timestamp: returnTs,
           createdBy: profile?.id || 'anonymous',
           createdByName: profile?.name || 'Staff',
           accountBalance: newBalance
-        });
+        };
+        batch.set(doc(db, 'financialTransactions', finId), finPayload);
+        steps.push({ kind: 'set', collection: 'financialTransactions', docId: finId, data: finPayload });
+      }
 
-        await logAction(profile, 'UPDATE_ACCOUNT', `Deducted ${(totalRefund ?? 0).toFixed(2)} from account for refund on Sale #${sale.id.slice(-6)}`, resolvedAccountId, 'account');
+      let queuedOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `return_${returnId}`,
+          txType: 'return_transaction',
+          mode: 'batch',
+          title: `Return • Sale #${sale.id.slice(-6)}`,
+          summary: `${returnItems.length} item(s)${overallReason ? ` — ${overallReason}` : ''}`,
+          amount: Number(totalRefund || 0),
+          locationId: sale.locationId || null,
+          locationName: null,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+          steps,
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
+      }
+
+      if (!queuedOffline) {
+        for (const item of returnItems) {
+          await logAction(
+            profile, 
+            item.returnType === 'return' ? 'ITEM_RETURN' : 'ITEM_REPLACEMENT',
+            `${item.returnType === 'return' ? 'Returned' : 'Replaced'} ${item.quantity}x ${item.name} from Sale #${sale.id.slice(-6)}. Reason: ${item.reason}`,
+            item.productId,
+            'product'
+          );
+        }
+        await logAction(
+          profile,
+          'RETURN_TRANSACTION',
+          `Processed ${returnData.items.length} items for ${returnData.totalRefund > 0 ? 'refund and/or ' : ''}replacement from Sale #${sale.id.slice(-6)}`,
+          returnId,
+          'return'
+        );
+        if (hasRefund && resolvedAccountId) {
+          await logAction(profile, 'UPDATE_ACCOUNT', `Deducted ${(totalRefund ?? 0).toFixed(2)} from account for refund on Sale #${sale.id.slice(-6)}`, resolvedAccountId, 'account');
+        }
       }
 
       clearDraft();
-      toast.success('Return/Replacement processed successfully');
+      if (queuedOffline) {
+        toast.warning('Return saved locally — will auto-sync when database refreshes.');
+      } else {
+        toast.success('Return/Replacement processed successfully');
+      }
       onSuccess();
       onClose();
     } catch (error) {

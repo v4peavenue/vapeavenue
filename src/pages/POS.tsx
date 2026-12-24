@@ -28,7 +28,19 @@ import {
   User
 } from 'lucide-react';
 import { calculateLoyaltyDiscount, processCustomerLoyaltyCheckout } from '@/lib/loyalty';
-import { executeSaleWithAuthoritativeInventory } from '@/lib/inventory';
+import {
+  executeSaleWithAuthoritativeInventory,
+  buildPosSaleQueuePayload,
+  executeZeroReadSaleBatch,
+} from '@/lib/inventory';
+import {
+  enqueueTransaction,
+  isQuotaOrNetworkError,
+  isQuotaError,
+  isReadQuotaError,
+  isReadQuotaLimitActive,
+  markReadQuotaHit,
+} from '@/lib/syncQueue';
 import { appendSaleToSalesHistoryCache } from '@/lib/reportCache';
 
 import { collection, onSnapshot, query, orderBy, addDoc, Timestamp, doc, updateDoc, increment, setDoc, writeBatch, limit, where, getDocs } from 'firebase/firestore';
@@ -1110,50 +1122,161 @@ export const POS: React.FC = () => {
       const saleRef = doc(collection(db, 'sales'));
       setLastSaleId(saleRef.id);
 
-      // Perform ATOMIC authoritative transaction for sale creation, exact stock deduction, accounts, and financial transactions
-      const saleResult = await executeSaleWithAuthoritativeInventory({
-        saleRef,
-        saleData,
-        cart,
-        checkoutLocationId,
-        resolvedSplits,
-        isPending,
-        isPromoPending,
-        isTotalPending,
-        customerDetails,
-        locations,
-        profile,
-        accounts
-      });
+      // Perform sale write:
+      // - Normally uses authoritative runTransaction (reads + writes atomically).
+      // - Once daily read threshold is hit (or if a read throws quota error), automatically
+      //   stops issuing Firestore reads and writes straight via zero-read writeBatch + increment.
+      // - Falls back to the local IndexedDB queue only if the write itself fails (write quota / offline).
+      let queuedOffline = false;
+      let usedZeroReadMode = isReadQuotaLimitActive();
 
-      // Immediately patch any matching cached Sales History entries (0 extra Firestore reads)
-      if (saleResult?.finalizedSale) {
+      const saveSaleLocally = async (err: any) => {
+        const queuePayload = buildPosSaleQueuePayload({
+          saleId: saleRef.id,
+          saleData,
+          cart,
+          checkoutLocationId,
+          resolvedSplits,
+          isPending,
+          isPromoPending,
+          isTotalPending,
+          customerDetails,
+          locations,
+          profile,
+          accounts
+        });
+
+        const itemSummaryShort = cart.map(i => `${i.name}${i.quantity > 1 ? ` x${i.quantity}` : ''}`).join(', ');
+        const branchName = locations.find(l => l.id === checkoutLocationId)?.name || null;
+
+        await enqueueTransaction({
+          id: `pos_sale_${saleRef.id}`,
+          txType: 'pos_sale',
+          mode: 'batch',
+          title: `POS Sale #${saleRef.id.substring(0, 8)} • ${customerDetails.name || 'Walk-In'}`,
+          summary: `${isPending ? '[Pending] ' : ''}${itemSummaryShort}`,
+          amount: Number(total || 0),
+          locationId: checkoutLocationId,
+          locationName: branchName,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+          steps: queuePayload.steps,
+          lastError: isQuotaError(err)
+            ? 'Database daily limit reached. Saved locally for manual upload.'
+            : 'Saved while offline. Upload manually when reconnected.',
+        });
+
+        // Patch Sales History cache immediately so staff sees the queued sale right away
         appendSaleToSalesHistoryCache(
-          saleResult.finalizedSale,
-          saleResult.createdTransactions || []
+          queuePayload.finalizedSale,
+          queuePayload.createdTransactions || []
         ).catch(() => {});
+
+        queuedOffline = true;
+      };
+
+      if (!usedZeroReadMode) {
+        try {
+          const saleResult = await executeSaleWithAuthoritativeInventory({
+            saleRef,
+            saleData,
+            cart,
+            checkoutLocationId,
+            resolvedSplits,
+            isPending,
+            isPromoPending,
+            isTotalPending,
+            customerDetails,
+            locations,
+            profile,
+            accounts
+          });
+
+          // Immediately patch any matching cached Sales History entries (0 extra Firestore reads)
+          if (saleResult?.finalizedSale) {
+            appendSaleToSalesHistoryCache(
+              saleResult.finalizedSale,
+              saleResult.createdTransactions || []
+            ).catch(() => {});
+          }
+        } catch (txErr: any) {
+          if (isReadQuotaError(txErr)) {
+            // Threshold hit: stop issuing Firestore reads for the rest of the Pacific day
+            // and retry this sale right away using zero-read writeBatch.
+            markReadQuotaHit(
+              'Daily read threshold reached. Live reads are paused — checkouts save using write-only mode.'
+            );
+            usedZeroReadMode = true;
+          } else if (isQuotaOrNetworkError(txErr)) {
+            await saveSaleLocally(txErr);
+          } else {
+            throw txErr;
+          }
+        }
       }
 
-      // 3. Update customer loyalty purchase count and check for card expiration/consumption
-      if (finalCustomerId && finalCustomerId !== 'walk-in' && finalCustomerId !== 'new') {
-        const loyaltyRes = await processCustomerLoyaltyCheckout(
-          finalCustomerId,
-          totalCartItemCount,
-          loyaltyDiscount > 0,
-          loyaltyResult.tier2Triggers
-        );
-
-        if (loyaltyRes.cardExpired) {
-          setExpiredCardNotice({
-            customerId: finalCustomerId,
-            customerName: loyaltyRes.customerName || customerDetails.name || 'Customer',
-            cardNumber: loyaltyRes.expiredCardNumber || ''
+      if (usedZeroReadMode && !queuedOffline) {
+        try {
+          const zeroReadResult = await executeZeroReadSaleBatch({
+            saleId: saleRef.id,
+            saleData,
+            cart,
+            checkoutLocationId,
+            resolvedSplits,
+            isPending,
+            isPromoPending,
+            isTotalPending,
+            customerDetails,
+            locations,
+            profile,
+            accounts
           });
+
+          if (zeroReadResult?.finalizedSale) {
+            appendSaleToSalesHistoryCache(
+              zeroReadResult.finalizedSale,
+              zeroReadResult.createdTransactions || []
+            ).catch(() => {});
+          }
+        } catch (writeErr: any) {
+          if (!isQuotaOrNetworkError(writeErr)) {
+            throw writeErr;
+          }
+          await saveSaleLocally(writeErr);
+        }
+      }
+
+      // 3. Update customer loyalty purchase count (skip live reads if queued OR read-threshold bypass is active)
+      if (!queuedOffline && !usedZeroReadMode && !isReadQuotaLimitActive() && finalCustomerId && finalCustomerId !== 'walk-in' && finalCustomerId !== 'new') {
+        try {
+          const loyaltyRes = await processCustomerLoyaltyCheckout(
+            finalCustomerId,
+            totalCartItemCount,
+            loyaltyDiscount > 0,
+            loyaltyResult.tier2Triggers
+          );
+
+          if (loyaltyRes.cardExpired) {
+            setExpiredCardNotice({
+              customerId: finalCustomerId,
+              customerName: loyaltyRes.customerName || customerDetails.name || 'Customer',
+              cardNumber: loyaltyRes.expiredCardNumber || ''
+            });
+          }
+        } catch (loyaltyErr: any) {
+          if (isReadQuotaError(loyaltyErr)) {
+            markReadQuotaHit(
+              'Daily read threshold reached. Live reads are paused — checkouts save using write-only mode.'
+            );
+          }
+          console.warn('Loyalty update skipped:', loyaltyErr);
         }
       }
 
       const itemSummary = cart.map(i => `${i.name}${i.quantity > 1 ? ` (x${i.quantity})` : ''}`).join(', ');
-      await logAction(profile, isPending ? 'CREATE_PENDING_SALE' : 'CREATE_SALE', `Processed ${isPending ? 'pending ' : ''}sale: Total ${(total ?? 0).toFixed(2)} [${itemSummary}]`, saleRef.id, 'sale');
+      if (!queuedOffline) {
+        await logAction(profile, isPending ? 'CREATE_PENDING_SALE' : 'CREATE_SALE', `Processed ${isPending ? 'pending ' : ''}sale: Total ${(total ?? 0).toFixed(2)} [${itemSummary}]`, saleRef.id, 'sale');
+      }
 
       setCart([]);
       setAppliedPromo(null);
@@ -1186,7 +1309,17 @@ export const POS: React.FC = () => {
 
       setIsCheckoutOpen(false);
       setIsSuccessOpen(true);
-      toast.success(isPending ? 'Sale marked as pending' : 'Sale completed successfully');
+      if (queuedOffline) {
+        toast.warning('Saved locally — click Upload on Home once database limit resets.');
+      } else if (usedZeroReadMode) {
+        toast.success(
+          isPending
+            ? 'Pending sale saved (read-free mode)'
+            : 'Sale completed (read-free mode — loyalty check paused)'
+        );
+      } else {
+        toast.success(isPending ? 'Sale marked as pending' : 'Sale completed successfully');
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'sales');
     } finally {

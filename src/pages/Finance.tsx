@@ -13,9 +13,18 @@ import {
   increment,
   addDoc,
   setDoc,
-  deleteDoc
+  deleteDoc,
+  writeBatch
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import {
+  enqueueTransaction,
+  fsIncrement,
+  generateFirestoreDocId,
+  isQuotaError,
+  isQuotaOrNetworkError,
+  SyncOperationStep,
+} from '@/lib/syncQueue';
 import { FinancialAccount, AuditLog, Transaction } from '@/types';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { 
@@ -349,7 +358,9 @@ export const Finance: React.FC = () => {
     const newBalance = (account.balance || 0) + balanceAdjustment;
 
     try {
-      const transRef = await addDoc(collection(db, 'financialTransactions'), {
+      const nowTs = Timestamp.now();
+      const transId = generateFirestoreDocId('financialTransactions');
+      const txPayload = {
         amount: Number(newTransaction.amount),
         type: newTransaction.type,
         accountId: newTransaction.accountId,
@@ -358,26 +369,63 @@ export const Finance: React.FC = () => {
         locationName: location?.name || null,
         category: newTransaction.category,
         description: newTransaction.description,
-        timestamp: Timestamp.now(),
+        timestamp: nowTs,
         createdBy: profile?.id || 'anonymous',
         createdByName: profile?.name || 'Staff',
         accountBalance: newBalance
-      });
-
-      await updateDoc(doc(db, 'accounts', newTransaction.accountId), {
+      };
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'financialTransactions', transId), txPayload);
+      batch.update(doc(db, 'accounts', newTransaction.accountId), {
         balance: increment(balanceAdjustment),
-        lastUpdated: Timestamp.now()
+        lastUpdated: nowTs
       });
+      const steps: SyncOperationStep[] = [
+        { kind: 'set', collection: 'financialTransactions', docId: transId, data: txPayload },
+        {
+          kind: 'update',
+          collection: 'accounts',
+          docId: newTransaction.accountId,
+          data: { balance: fsIncrement(balanceAdjustment), lastUpdated: nowTs },
+        },
+      ];
 
-      await logAction(
-        profile, 
-        'MANUAL_TRANSACTION', 
-        `${newTransaction.type === 'income' ? 'Income' : 'Expense'}: ${newTransaction.description} (${settings.currency}${newTransaction.amount}) on ${account.name}`, 
-        transRef.id, 
-        'transaction'
-      );
+      let queuedOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `fin_tx_${transId}`,
+          txType: 'finance_transaction',
+          mode: 'batch',
+          title: `${newTransaction.type === 'income' ? 'Income' : 'Expense'} • ${newTransaction.category}`,
+          summary: newTransaction.description || account.name,
+          amount: Number(newTransaction.amount),
+          locationId: newTransaction.locationId || null,
+          locationName: location?.name || null,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+          steps,
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
+      }
 
-      toast.success('Transaction recorded successfully');
+      if (!queuedOffline) {
+        await logAction(
+          profile, 
+          'MANUAL_TRANSACTION', 
+          `${newTransaction.type === 'income' ? 'Income' : 'Expense'}: ${newTransaction.description} (${settings.currency}${newTransaction.amount}) on ${account.name}`, 
+          transId, 
+          'transaction'
+        );
+        toast.success('Transaction recorded successfully');
+      } else {
+        toast.warning('Transaction saved locally — will auto-sync when database refreshes.');
+      }
       setIsAddTransactionOpen(false);
       setNewTransaction({
         amount: 0,
@@ -417,7 +465,9 @@ export const Finance: React.FC = () => {
     const newBalance = (account.balance || 0) - expenseAmount;
 
     try {
-      const transRef = await addDoc(collection(db, 'financialTransactions'), {
+      const nowTs = Timestamp.now();
+      const transId = generateFirestoreDocId('financialTransactions');
+      const txPayload = {
         amount: expenseAmount,
         type: 'expense',
         accountId: expenseAccountId,
@@ -426,26 +476,63 @@ export const Finance: React.FC = () => {
         locationName: location?.name || 'Central',
         category: expenseCategory,
         description: expenseDescription,
-        timestamp: Timestamp.now(),
+        timestamp: nowTs,
         createdBy: profile?.id || 'anonymous',
         createdByName: profile?.name || user?.email || 'Staff',
         accountBalance: newBalance
-      });
-
-      await updateDoc(doc(db, 'accounts', expenseAccountId), {
+      };
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'financialTransactions', transId), txPayload);
+      batch.update(doc(db, 'accounts', expenseAccountId), {
         balance: increment(-expenseAmount),
-        lastUpdated: Timestamp.now()
+        lastUpdated: nowTs
       });
+      const steps: SyncOperationStep[] = [
+        { kind: 'set', collection: 'financialTransactions', docId: transId, data: txPayload },
+        {
+          kind: 'update',
+          collection: 'accounts',
+          docId: expenseAccountId,
+          data: { balance: fsIncrement(-expenseAmount), lastUpdated: nowTs },
+        },
+      ];
 
-      await logAction(
-        profile, 
-        'MANUAL_TRANSACTION', 
-        `Expense: ${expenseDescription} (${settings.currency}${expenseAmount}) on ${account.name}`, 
-        transRef.id, 
-        'transaction'
-      );
+      let queuedOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `expense_${transId}`,
+          txType: 'expense',
+          mode: 'batch',
+          title: `Expense • ${expenseCategory}`,
+          summary: expenseDescription || `Paid via ${account.name}`,
+          amount: expenseAmount,
+          locationId: locationIdResolved,
+          locationName: location?.name || 'Central',
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || user?.email || 'Staff',
+          steps,
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
+      }
 
-      toast.success('Expense recorded successfully!');
+      if (!queuedOffline) {
+        await logAction(
+          profile, 
+          'MANUAL_TRANSACTION', 
+          `Expense: ${expenseDescription} (${settings.currency}${expenseAmount}) on ${account.name}`, 
+          transId, 
+          'transaction'
+        );
+        toast.success('Expense recorded successfully!');
+      } else {
+        toast.warning('Expense saved locally — will auto-sync when database refreshes.');
+      }
       
       // Reset expense form
       setExpenseAmount(0);
@@ -482,44 +569,86 @@ export const Finance: React.FC = () => {
     }
 
     try {
-      // 1. Deduct from source account
-      await updateDoc(doc(db, 'accounts', sourceAccountId), {
-        balance: increment(-transferAmount),
-        lastUpdated: Timestamp.now()
-      });
-
-      // 2. Add to destination account
-      await updateDoc(doc(db, 'accounts', destAccountId), {
-        balance: increment(transferAmount),
-        lastUpdated: Timestamp.now()
-      });
-
-      // 3. Record transfer transaction in database
-      const transRef = await addDoc(collection(db, 'financialTransactions'), {
+      const nowTs = Timestamp.now();
+      const transId = generateFirestoreDocId('financialTransactions');
+      const description = transferDescription || `Fund transfer from ${sourceAccount.name} to ${destAccount.name}`;
+      const txPayload = {
         amount: transferAmount,
         type: 'transfer',
+        status: 'completed',
         accountId: sourceAccountId,
         accountName: sourceAccount.name,
         toAccountId: destAccountId,
         toAccountName: destAccount.name,
         category: 'Fund Transfer',
-        description: transferDescription || `Fund transfer from ${sourceAccount.name} to ${destAccount.name}`,
-        timestamp: Timestamp.now(),
+        description,
+        timestamp: nowTs,
         createdBy: profile?.id || 'anonymous',
         createdByName: profile?.name || user?.email || 'Staff',
         accountBalance: (sourceAccount.balance || 0) - transferAmount,
         destAccountBalance: (destAccount.balance || 0) + transferAmount
+      };
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'accounts', sourceAccountId), {
+        balance: increment(-transferAmount),
+        lastUpdated: nowTs
       });
+      batch.update(doc(db, 'accounts', destAccountId), {
+        balance: increment(transferAmount),
+        lastUpdated: nowTs
+      });
+      batch.set(doc(db, 'financialTransactions', transId), txPayload);
 
-      await logAction(
-        profile,
-        'FUND_TRANSFER',
-        `Transferred ${settings.currency}${transferAmount} from ${sourceAccount.name} to ${destAccount.name}`,
-        transRef.id,
-        'transaction'
-      );
+      const steps: SyncOperationStep[] = [
+        {
+          kind: 'update',
+          collection: 'accounts',
+          docId: sourceAccountId,
+          data: { balance: fsIncrement(-transferAmount), lastUpdated: nowTs },
+        },
+        {
+          kind: 'update',
+          collection: 'accounts',
+          docId: destAccountId,
+          data: { balance: fsIncrement(transferAmount), lastUpdated: nowTs },
+        },
+        { kind: 'set', collection: 'financialTransactions', docId: transId, data: txPayload },
+      ];
 
-      toast.success('Funds transferred successfully!');
+      let queuedOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `transfer_${transId}`,
+          txType: 'fund_transfer',
+          mode: 'batch',
+          title: `Transfer • ${sourceAccount.name} → ${destAccount.name}`,
+          summary: description,
+          amount: transferAmount,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || user?.email || 'Staff',
+          steps,
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
+      }
+
+      if (!queuedOffline) {
+        await logAction(
+          profile,
+          'FUND_TRANSFER',
+          `Transferred ${settings.currency}${transferAmount} from ${sourceAccount.name} to ${destAccount.name}`,
+          transId,
+          'transaction'
+        );
+        toast.success('Funds transferred successfully!');
+      } else {
+        toast.warning('Transfer saved locally — will auto-sync when database refreshes.');
+      }
       
       // Reset transfer form
       setTransferAmount(0);

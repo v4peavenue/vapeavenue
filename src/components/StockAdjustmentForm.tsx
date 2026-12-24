@@ -38,13 +38,22 @@ import {
 } from '@/components/ui/select';
 import { Product, Location, StockAdjustment } from '@/types';
 import { db } from '@/lib/firebase';
-import { doc, updateDoc, collection, addDoc, Timestamp, increment, arrayUnion } from 'firebase/firestore';
+import { doc, updateDoc, collection, addDoc, Timestamp, increment, arrayUnion, writeBatch } from 'firebase/firestore';
 import { useAuth } from '@/contexts/AuthContext';
 import { logAction } from '@/lib/audit';
 import { toast } from 'sonner';
 import { OperationType, handleFirestoreError } from '@/lib/firestore-utils';
 import { useFormDraft } from '@/hooks/useFormDraft';
 import { DraftStatusBanner } from '@/components/DraftStatusBanner';
+import {
+  enqueueTransaction,
+  fsArrayUnion,
+  fsIncrement,
+  generateFirestoreDocId,
+  isQuotaError,
+  isQuotaOrNetworkError,
+  SyncOperationStep,
+} from '@/lib/syncQueue';
 
 interface StockAdjustmentFormProps {
   isOpen: boolean;
@@ -380,24 +389,30 @@ export const StockAdjustmentForm: React.FC<StockAdjustmentFormProps> = ({
 
     try {
       const toastId = toast.loading('Recording stock adjustment...');
+      const nowTs = Timestamp.now();
+      const adjId = generateFirestoreDocId('stockAdjustments');
 
-      // Update Product in Firestore
+      // Update Product & Log atomically
       const productRef = doc(db, 'products', data.productId);
       const updateData: any = {
         stock: increment(adjustmentAmount),
         locationIds: arrayUnion(data.locationId),
-        updatedAt: Timestamp.now()
+        updatedAt: nowTs
+      };
+      const queueUpdateData: any = {
+        stock: fsIncrement(adjustmentAmount),
+        locationIds: fsArrayUnion(data.locationId),
+        updatedAt: nowTs
       };
 
       if (data.type === 'set') {
         updateData[`stocks.${data.locationId}`] = newStockAtLocation;
+        queueUpdateData[`stocks.${data.locationId}`] = newStockAtLocation;
       } else {
         updateData[`stocks.${data.locationId}`] = increment(adjustmentAmount);
+        queueUpdateData[`stocks.${data.locationId}`] = fsIncrement(adjustmentAmount);
       }
 
-      await updateDoc(productRef, updateData);
-
-      // Record Adjustment Log
       const fullReasonText = data.reason?.trim() 
         ? `[${currentCategoryConfig.label}] ${data.reason.trim()}`
         : currentCategoryConfig.label;
@@ -415,25 +430,60 @@ export const StockAdjustmentForm: React.FC<StockAdjustmentFormProps> = ({
         reason: fullReasonText,
         adjustedBy: user.uid,
         adjustedByName: profile.name || user.email || 'Unknown',
-        timestamp: Timestamp.now()
+        timestamp: nowTs
       };
 
-      await addDoc(collection(db, 'stockAdjustments'), adjustment);
+      const batch = writeBatch(db);
+      batch.update(productRef, updateData);
+      batch.set(doc(db, 'stockAdjustments', adjId), adjustment);
+      const steps: SyncOperationStep[] = [
+        { kind: 'update', collection: 'products', docId: data.productId, data: queueUpdateData },
+        { kind: 'set', collection: 'stockAdjustments', docId: adjId, data: adjustment },
+      ];
 
-      await logAction(
-        profile, 
-        'STOCK_ADJUSTMENT', 
-        `Adjusted stock for ${selectedProduct.name} at ${selectedLocation.name} (${currentCategoryConfig.label}): ${data.type === 'subtract' ? '-' : data.type === 'add' ? '+' : '='}${qty} (Stock: ${currentStockAtLocation} -> ${newStockAtLocation})`,
-        data.productId,
-        'product'
-      );
+      let queuedOffline = false;
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
+        await enqueueTransaction({
+          id: `stock_adj_${adjId}`,
+          txType: 'stock_adjustment',
+          mode: 'batch',
+          title: `Stock Adjust • ${selectedProduct.name}`,
+          summary: `${selectedLocation.name} (${data.type === 'subtract' ? '-' : data.type === 'add' ? '+' : '='}${qty}) — ${fullReasonText}`,
+          locationId: data.locationId,
+          locationName: selectedLocation.name,
+          createdBy: user.uid,
+          createdByName: profile.name || user.email || 'Staff',
+          steps,
+          lastError: isQuotaError(commitErr)
+            ? 'Database daily limit reached. Will auto-sync when refreshed.'
+            : 'Saved while offline. Will auto-sync when reconnected.',
+        });
+        queuedOffline = true;
+      }
+
+      if (!queuedOffline) {
+        await logAction(
+          profile, 
+          'STOCK_ADJUSTMENT', 
+          `Adjusted stock for ${selectedProduct.name} at ${selectedLocation.name} (${currentCategoryConfig.label}): ${data.type === 'subtract' ? '-' : data.type === 'add' ? '+' : '='}${qty} (Stock: ${currentStockAtLocation} -> ${newStockAtLocation})`,
+          data.productId,
+          'product'
+        );
+      }
 
       toast.dismiss(toastId);
-      toast.success(
-        data.reasonCategory === 'defective' 
-          ? `Defective stock adjusted (-${qty} units logged)` 
-          : 'Stock adjusted successfully'
-      );
+      if (queuedOffline) {
+        toast.warning('Stock adjustment saved locally — will auto-sync when database refreshes.');
+      } else {
+        toast.success(
+          data.reasonCategory === 'defective' 
+            ? `Defective stock adjusted (-${qty} units logged)` 
+            : 'Stock adjusted successfully'
+        );
+      }
       clearDraft();
       reset({
         productId: '',
