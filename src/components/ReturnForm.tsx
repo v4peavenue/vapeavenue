@@ -28,6 +28,7 @@ import { toast } from 'sonner';
 import { useAuth } from '@/contexts/AuthContext';
 import { logAction } from '@/lib/audit';
 import { useFormDraft } from '@/hooks/useFormDraft';
+import { toSafeDate } from '@/lib/firestore-utils';
 import {
   enqueueTransaction,
   fsIncrement,
@@ -399,7 +400,7 @@ export const ReturnForm: React.FC<ReturnFormProps> = ({ isOpen, onClose, sale, p
             )}
           </div>
           <DialogDescription>
-            Sale #{sale.id.slice(-6)} • {new Date(sale.timestamp.toDate()).toLocaleDateString()}
+            Sale #{sale.id.slice(-6)} • {toSafeDate(sale.timestamp).toLocaleDateString()}
           </DialogDescription>
         </DialogHeader>
 

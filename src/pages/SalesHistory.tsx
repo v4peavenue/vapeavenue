@@ -63,7 +63,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { logAction } from '@/lib/audit';
-import { OperationType, handleFirestoreError } from '@/lib/firestore-utils';
+import { OperationType, handleFirestoreError, toSafeDate } from '@/lib/firestore-utils';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
@@ -2595,10 +2595,10 @@ export const SalesHistory: React.FC = () => {
                 <TableRow key={sale.id} className="hover:bg-slate-50/50">
                   <TableCell className="whitespace-nowrap">
                     <div className="font-medium text-slate-900">
-                      {format(sale.timestamp.toDate(), 'MMM dd, yyyy')}
+                      {format(toSafeDate(sale.timestamp), 'MMM dd, yyyy')}
                     </div>
                     <div className="text-xs text-slate-500">
-                      {format(sale.timestamp.toDate(), 'HH:mm:ss')}
+                      {format(toSafeDate(sale.timestamp), 'HH:mm:ss')}
                     </div>
                   </TableCell>
                   <TableCell className="font-mono text-xs text-slate-500">{(sale.id || '').substring(0, 8)}...</TableCell>
@@ -2879,10 +2879,10 @@ export const SalesHistory: React.FC = () => {
                     <TableRow key={sale.id} className="hover:bg-slate-50/50">
                       <TableCell className="whitespace-nowrap">
                         <div className="font-medium text-slate-900">
-                          {format(sale.timestamp.toDate(), 'MMM dd, yyyy')}
+                          {format(toSafeDate(sale.timestamp), 'MMM dd, yyyy')}
                         </div>
                         <div className="text-xs text-slate-500">
-                          {format(sale.timestamp.toDate(), 'HH:mm:ss')}
+                          {format(toSafeDate(sale.timestamp), 'HH:mm:ss')}
                         </div>
                       </TableCell>
                       <TableCell className="font-mono text-xs text-slate-500">{(sale.id || '').substring(0, 8)}...</TableCell>
@@ -3061,7 +3061,7 @@ export const SalesHistory: React.FC = () => {
               <div className="flex justify-between items-center bg-slate-50 p-2.5 rounded-lg border">
                 <span className="text-xs text-slate-500 font-bold uppercase tracking-wider">Transaction Date</span>
                 <span className="text-xs font-semibold text-slate-800">
-                  {format(selectedSale.timestamp.toDate(), 'MMM dd, yyyy HH:mm:ss')}
+                  {format(toSafeDate(selectedSale.timestamp), 'MMM dd, yyyy HH:mm:ss')}
                 </span>
               </div>
 
@@ -3561,7 +3561,7 @@ export const SalesHistory: React.FC = () => {
                 <div>
                   <Label className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Return Date</Label>
                   <p className="text-xs font-semibold text-slate-800 mt-0.5">
-                    {format(selectedReturn.timestamp.toDate(), 'MM/dd/yyyy HH:mm:ss')}
+                    {format(toSafeDate(selectedReturn.timestamp), 'MM/dd/yyyy HH:mm:ss')}
                   </p>
                 </div>
                 <div>

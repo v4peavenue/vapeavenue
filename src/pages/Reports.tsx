@@ -2172,7 +2172,7 @@ export const Reports: React.FC = () => {
     <TableRow key={sale.id} className="hover:bg-slate-50/50 transition-colors">
       <TableCell className="font-mono text-[10px] text-slate-500">#{sale.id.slice(0, 8)}</TableCell>
       <TableCell className="text-xs font-medium">
-        {format(sale.timestamp.toDate(), 'MMM dd, yyyy HH:mm')}
+        {format(parseTimestampDate(sale.timestamp), 'MMM dd, yyyy HH:mm')}
       </TableCell>
       {selectedLocationId === 'all' && (
         <TableCell className="text-xs">
@@ -2301,7 +2301,7 @@ export const Reports: React.FC = () => {
   const renderAdjustmentRow = (adj: StockAdjustment) => (
     <TableRow key={adj.id} className="hover:bg-slate-50/50 transition-colors">
       <TableCell className="text-xs whitespace-nowrap">
-        {format(adj.timestamp.toDate(), 'MMM dd, yyyy HH:mm')}
+        {format(parseTimestampDate(adj.timestamp), 'MMM dd, yyyy HH:mm')}
       </TableCell>
       <TableCell className="font-medium text-xs">{adj.productName}</TableCell>
       {selectedLocationId === 'all' && (

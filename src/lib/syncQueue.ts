@@ -456,6 +456,8 @@ function encodeValue(val: any): any {
 // Decode back to live Firestore values / FieldValues for writeBatch execution
 function decodeForFirestore(val: any): any {
   if (val === null || val === undefined) return val;
+  if (val instanceof Timestamp) return val;
+  if (val instanceof Date) return val;
   if (Array.isArray(val)) {
     return val.map(decodeForFirestore);
   }
@@ -478,6 +480,17 @@ function decodeForFirestore(val: any): any {
     if (val.__jsDate === true && typeof val.ms === 'number') {
       return new Date(val.ms);
     }
+    // Preserve live Timestamp-like instances (e.g., when called directly by zero-read batch)
+    if (typeof val.toMillis === 'function' && typeof val.seconds === 'number') {
+      return new Timestamp(val.seconds, typeof val.nanoseconds === 'number' ? val.nanoseconds : 0);
+    }
+    if (
+      typeof val.seconds === 'number' &&
+      typeof val.nanoseconds === 'number' &&
+      Object.keys(val).length === 2
+    ) {
+      return new Timestamp(val.seconds, val.nanoseconds);
+    }
     const out: Record<string, any> = {};
     for (const k of Object.keys(val)) {
       out[k] = decodeForFirestore(val[k]);
@@ -490,6 +503,8 @@ function decodeForFirestore(val: any): any {
 // Decode keeping plain JS types & Timestamps (for passing to live_action handlers)
 function decodePlain(val: any): any {
   if (val === null || val === undefined) return val;
+  if (val instanceof Timestamp) return val;
+  if (val instanceof Date) return val;
   if (Array.isArray(val)) {
     return val.map(decodePlain);
   }
@@ -499,6 +514,16 @@ function decodePlain(val: any): any {
     }
     if (val.__jsDate === true && typeof val.ms === 'number') {
       return new Date(val.ms);
+    }
+    if (typeof val.toMillis === 'function' && typeof val.seconds === 'number') {
+      return new Timestamp(val.seconds, typeof val.nanoseconds === 'number' ? val.nanoseconds : 0);
+    }
+    if (
+      typeof val.seconds === 'number' &&
+      typeof val.nanoseconds === 'number' &&
+      Object.keys(val).length === 2
+    ) {
+      return new Timestamp(val.seconds, val.nanoseconds);
     }
     const out: Record<string, any> = {};
     for (const k of Object.keys(val)) {

@@ -26,6 +26,7 @@ import {
   SyncOperationStep,
 } from '@/lib/syncQueue';
 import { FinancialAccount, AuditLog, Transaction } from '@/types';
+import { toSafeDate } from '@/lib/firestore-utils';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { 
   Wallet, 
@@ -1038,7 +1039,7 @@ export const Finance: React.FC = () => {
                   <div className="text-[9px] text-slate-400 font-bold uppercase tracking-wider flex items-center gap-1">
                     <span>Updated:</span>
                     <span className="font-mono text-slate-500 normal-case font-normal">
-                      {acc.lastUpdated ? format(acc.lastUpdated.toDate(), 'MMM dd, HH:mm') : 'N/A'}
+                      {acc.lastUpdated ? format(toSafeDate(acc.lastUpdated), 'MMM dd, HH:mm') : 'N/A'}
                     </span>
                   </div>
                 </div>

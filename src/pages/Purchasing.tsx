@@ -30,6 +30,7 @@ import {
   SyncOperationStep,
 } from '@/lib/syncQueue';
 import { PurchaseOrder, Product, Location, Supplier, PaymentOption } from '@/types';
+import { toSafeDate } from '@/lib/firestore-utils';
 import { Button } from '@/components/ui/button';
 import { DateRangeQueryGuardrail, GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
 import {
@@ -825,7 +826,7 @@ export const Purchasing: React.FC = () => {
                   <TableRow key={po.id} className="hover:bg-slate-50/50">
                     <TableCell className="font-mono font-medium">{po.poNumber}</TableCell>
                     <TableCell className="text-xs">
-                      {format(po.createdAt.toDate(), 'MMM dd, yyyy')}
+                      {format(toSafeDate(po.createdAt), 'MMM dd, yyyy')}
                     </TableCell>
                     <TableCell className="text-sm">{po.supplierName}</TableCell>
                     <TableCell className="text-xs">
@@ -890,7 +891,7 @@ export const Purchasing: React.FC = () => {
                       {po.poNumber}
                     </span>
                     <span className="text-[11px] text-slate-400 font-medium">
-                      {format(po.createdAt.toDate(), 'MMM dd, yyyy')}
+                      {format(toSafeDate(po.createdAt), 'MMM dd, yyyy')}
                     </span>
                   </div>
 
@@ -993,7 +994,7 @@ export const Purchasing: React.FC = () => {
                 </div>
                 <div>
                   <p className="text-slate-500">Created At</p>
-                  <p className="font-medium">{format(selectedPO.createdAt.toDate(), 'PPP')}</p>
+                  <p className="font-medium">{format(toSafeDate(selectedPO.createdAt), 'PPP')}</p>
                 </div>
               </div>
 

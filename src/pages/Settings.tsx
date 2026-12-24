@@ -64,6 +64,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useSettings, SmtpSettings } from '@/contexts/SettingsContext';
 import { MapPin, Coins } from 'lucide-react';
 import { logAction } from '@/lib/audit';
+import { toSafeDate } from '@/lib/firestore-utils';
 import { reconcileSystemData } from '@/lib/reconciliation';
 import { authoritativeVoidSale } from '@/lib/inventory';
 import { motion } from 'motion/react';
@@ -475,7 +476,7 @@ export const Settings: React.FC = () => {
       }
 
       if (log.timestamp) {
-        const logDate = log.timestamp.toDate();
+        const logDate = toSafeDate(log.timestamp);
 
         if (auditStartDate) {
           const start = new Date(auditStartDate);
