@@ -51,9 +51,10 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useLocations } from '@/contexts/LocationContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { Sale, PriceTier, PaymentOption } from '@/types';
-import { authoritativeVoidSale } from '@/lib/inventory';
+import { authoritativeVoidSale, buildVoidSaleQueueSteps } from '@/lib/inventory';
 import {
   enqueueTransaction,
+  executeUniformWrite,
   fsIncrement,
   generateFirestoreDocId,
   isQuotaError,
@@ -1251,53 +1252,55 @@ export const SalesHistory: React.FC = () => {
     isVoidingRef.current = true;
     setIsVoiding(true);
     try {
-      const res = await authoritativeVoidSale({
-        saleToVoid,
-        voidAccountId,
-        profile,
-        locations,
-        accounts
-      });
-
-      updateSaleInSalesHistoryCache(saleToVoid.id, { status: 'voided', updatedAt: Timestamp.now() }, [], saleToVoid.locationId).catch(() => {});
-      setSales(prev => prev.map(s => s.id === saleToVoid.id ? { ...s, status: 'voided' } : s));
-
-      await logAction(profile, 'VOID_SALE', `Voided sale: ${saleToVoid.id} (Deducted from ${account.name})`, saleToVoid.id, 'sale');
-      
-      toast.success(res.message || 'Sale voided successfully. Stock has been returned and payments reversed.');
-      setIsVoidDialogOpen(false);
-      setSaleToVoid(null);
-      setSelectedSale(null);
-    } catch (error: any) {
-      if (isQuotaOrNetworkError(error)) {
-        await enqueueTransaction({
-          id: `void_sale_${saleToVoid.id}`,
-          txType: 'void_sale',
-          mode: 'live_action',
-          title: `Void Sale #${(saleToVoid.id || '').substring(0, 8)}`,
-          summary: `Refund from ${account.name} (${saleToVoid.customerDetails?.name || 'Walk-In'}) • Will run live stock check`,
-          amount: Number(saleToVoid.total || 0),
-          locationId: saleToVoid.locationId || null,
-          locationName: locations.find(l => l.id === saleToVoid.locationId)?.name || null,
-          createdBy: profile?.id || 'anonymous',
-          createdByName: profile?.name || 'Staff',
-          actionPayload: {
+      const writeRes = await executeUniformWrite({
+        runWithReads: () =>
+          authoritativeVoidSale({
             saleToVoid,
             voidAccountId,
             profile,
             locations,
             accounts,
-          },
-          lastError: isQuotaError(error)
-            ? 'Queued safely — requires live read to avoid double-restoring stock.'
-            : 'Saved while offline — will execute with live check when online.',
-        });
-        toast.warning('Void queued locally — will apply once database live reads refresh.');
-        setIsVoidDialogOpen(false);
-        setSaleToVoid(null);
-        setSelectedSale(null);
-        return;
+          }),
+        buildZeroReadSteps: () =>
+          buildVoidSaleQueueSteps({
+            saleToVoid,
+            voidAccountId,
+            profile,
+            locations,
+            accounts,
+          }),
+        queueMeta: {
+          id: `void_sale_${saleToVoid.id}`,
+          txType: 'void_sale',
+          title: `Void Sale #${(saleToVoid.id || '').substring(0, 8)}`,
+          summary: `Refund from ${account.name} (${saleToVoid.customerDetails?.name || 'Walk-In'})`,
+          amount: Number(saleToVoid.total || 0),
+          locationId: saleToVoid.locationId || null,
+          locationName: locations.find(l => l.id === saleToVoid.locationId)?.name || null,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || 'Staff',
+        },
+      });
+
+      updateSaleInSalesHistoryCache(saleToVoid.id, { status: 'voided', updatedAt: Timestamp.now() }, [], saleToVoid.locationId).catch(() => {});
+      setSales(prev => prev.map(s => s.id === saleToVoid.id ? { ...s, status: 'voided' } : s));
+
+      if (writeRes.outcome !== 'queued') {
+        await logAction(profile, 'VOID_SALE', `Voided sale: ${saleToVoid.id} (Deducted from ${account.name})`, saleToVoid.id, 'sale');
       }
+
+      if (writeRes.outcome === 'queued') {
+        toast.warning('Void saved locally — click Upload on Home once write limit resets.');
+      } else if (writeRes.outcome === 'zero_read_write') {
+        toast.success('Sale voided successfully (read-free mode). Stock restored and payment reversed.');
+      } else {
+        toast.success(writeRes.result?.message || 'Sale voided successfully. Stock has been returned and payments reversed.');
+      }
+
+      setIsVoidDialogOpen(false);
+      setSaleToVoid(null);
+      setSelectedSale(null);
+    } catch (error: any) {
       console.error("Error voiding sale:", error);
       toast.error(error?.message || 'Failed to void sale. Please inspect your database connection.');
       handleFirestoreError(error, OperationType.UPDATE, 'sales');
@@ -1325,134 +1328,233 @@ export const SalesHistory: React.FC = () => {
     isReversingRef.current = true;
     setIsReversing(true);
     try {
-      const batch = writeBatch(db);
+      const buildReverseReturnSteps = (saleOverride?: Sale | null): SyncOperationStep[] => {
+        const nowTs = Timestamp.now();
+        const steps: SyncOperationStep[] = [];
 
-      // 1. Return refund amount back to selected account (deducting/adjusting from the refund account balance)
-      if (returnToReverse.totalRefund > 0 && account) {
-        const accountRef = doc(db, 'accounts', reverseAccountId);
-        batch.set(accountRef, {
-          balance: increment(returnToReverse.totalRefund),
-          lastUpdated: Timestamp.now()
-        }, { merge: true });
+        if (returnToReverse.totalRefund > 0 && account) {
+          steps.push({
+            kind: 'set',
+            collection: 'accounts',
+            docId: reverseAccountId,
+            merge: true,
+            data: {
+              balance: fsIncrement(returnToReverse.totalRefund),
+              lastUpdated: nowTs,
+            },
+          });
 
-        // Financial transaction representing income (refund cancellation)
-        const newTransRef = doc(collection(db, 'financialTransactions'));
-        batch.set(newTransRef, {
-          amount: returnToReverse.totalRefund,
-          type: 'income',
-          accountId: reverseAccountId,
-          accountName: account.name,
-          locationId: returnToReverse.locationId || null,
-          locationName: locations.find(l => l.id === returnToReverse.locationId)?.name || null,
-          category: 'Sales',
-          description: `Reverse Return: Cancelled refund from Return #${(returnToReverse.id || '').substring(0, 8)}`,
-          timestamp: Timestamp.now(),
-          createdBy: profile?.id || 'anonymous',
-          createdByName: profile?.name || 'Staff',
-          accountBalance: (account.balance || 0) + returnToReverse.totalRefund
-        });
-      }
-
-      // 2. Reverse stock levels for restocked items (decrement stock back since they are no longer returned)
-      for (const item of returnToReverse.items) {
-        const prodId = item.productId || (item as any).id;
-        if (item.restock && prodId) {
-          const productRef = doc(db, 'products', prodId);
-          const stockUpdates: Record<string, any> = {
-            stock: increment(-item.quantity),
-            updatedAt: Timestamp.now()
-          };
-          if (returnToReverse.locationId) {
-            stockUpdates[`stocks.${returnToReverse.locationId}`] = increment(-item.quantity);
-          }
-          batch.update(productRef, stockUpdates);
+          const newTransId = generateFirestoreDocId('financialTransactions');
+          steps.push({
+            kind: 'set',
+            collection: 'financialTransactions',
+            docId: newTransId,
+            data: {
+              amount: returnToReverse.totalRefund,
+              type: 'income',
+              accountId: reverseAccountId,
+              accountName: account.name,
+              locationId: returnToReverse.locationId || null,
+              locationName: locations.find(l => l.id === returnToReverse.locationId)?.name || null,
+              category: 'Sales',
+              description: `Reverse Return: Cancelled refund from Return #${(returnToReverse.id || '').substring(0, 8)}`,
+              timestamp: nowTs,
+              createdBy: profile?.id || 'anonymous',
+              createdByName: profile?.name || 'Staff',
+              accountBalance: (account.balance || 0) + returnToReverse.totalRefund,
+            },
+          });
         }
-      }
 
-      // 3. Update original sale items returnedQuantity and status
-      const saleRef = doc(db, 'sales', returnToReverse.originalSaleId);
-      const saleSnap = await getDoc(saleRef);
-      if (saleSnap.exists()) {
-        const saleData = saleSnap.data() as Sale;
-        const updatedItems = (saleData.items || []).map(item => {
-          const returnedItem = returnToReverse.items?.find((i: any) => (i.productId || i.id) === (item.productId || (item as any).id));
-          if (returnedItem) {
-            const currentReturned = item.returnedQuantity || 0;
-            return {
-              ...item,
-              returnedQuantity: Math.max(0, currentReturned - returnedItem.quantity)
+        for (const item of returnToReverse.items) {
+          const prodId = item.productId || (item as any).id;
+          if (item.restock && prodId) {
+            const stockUpdates: Record<string, any> = {
+              stock: fsIncrement(-item.quantity),
+              updatedAt: nowTs,
             };
+            if (returnToReverse.locationId) {
+              stockUpdates[`stocks.${returnToReverse.locationId}`] = fsIncrement(-item.quantity);
+            }
+            steps.push({
+              kind: 'update',
+              collection: 'products',
+              docId: prodId,
+              data: stockUpdates,
+            });
           }
-          return item;
+        }
+
+        const cachedSale = saleOverride ?? sales.find(s => s.id === returnToReverse.originalSaleId) ?? null;
+        if (cachedSale && Array.isArray(cachedSale.items)) {
+          const updatedItems = cachedSale.items.map(item => {
+            const returnedItem = returnToReverse.items?.find(
+              (i: any) => (i.productId || i.id) === (item.productId || (item as any).id)
+            );
+            if (returnedItem) {
+              const currentReturned = item.returnedQuantity || 0;
+              return {
+                ...item,
+                returnedQuantity: Math.max(0, currentReturned - returnedItem.quantity),
+              };
+            }
+            return item;
+          });
+          const hasAnyReturnsLeft = updatedItems.some(i => (i.returnedQuantity || 0) > 0);
+          steps.push({
+            kind: 'update',
+            collection: 'sales',
+            docId: returnToReverse.originalSaleId,
+            data: {
+              items: updatedItems,
+              status: hasAnyReturnsLeft ? 'partially_returned' : 'completed',
+              updatedAt: nowTs,
+            },
+          });
+        } else {
+          steps.push({
+            kind: 'update',
+            collection: 'sales',
+            docId: returnToReverse.originalSaleId,
+            data: {
+              status: 'completed',
+              updatedAt: nowTs,
+            },
+          });
+        }
+
+        steps.push({
+          kind: 'update',
+          collection: 'returnTransactions',
+          docId: returnToReverse.id,
+          data: {
+            status: 'voided',
+            updatedAt: nowTs,
+          },
         });
 
-        const hasAnyReturnsLeft = updatedItems.some(i => (i.returnedQuantity || 0) > 0);
-        const newStatus = hasAnyReturnsLeft ? 'partially_returned' : 'completed';
+        return steps;
+      };
 
-        batch.update(saleRef, {
-          items: updatedItems,
-          status: newStatus,
-          updatedAt: Timestamp.now()
-        });
-      } else {
-        batch.update(saleRef, {
-          status: 'completed',
-          updatedAt: Timestamp.now()
-        });
-      }
+      const writeRes = await executeUniformWrite({
+        runWithReads: async () => {
+          const batch = writeBatch(db);
+          const nowTs = Timestamp.now();
 
-      // 4. Update return transaction record status to voided
-      const returnRef = doc(db, 'returnTransactions', returnToReverse.id);
-      batch.update(returnRef, {
-        status: 'voided',
-        updatedAt: Timestamp.now()
-      });
+          if (returnToReverse.totalRefund > 0 && account) {
+            const accountRef = doc(db, 'accounts', reverseAccountId);
+            batch.set(accountRef, {
+              balance: increment(returnToReverse.totalRefund),
+              lastUpdated: nowTs,
+            }, { merge: true });
 
-      await batch.commit();
+            const newTransRef = doc(collection(db, 'financialTransactions'));
+            batch.set(newTransRef, {
+              amount: returnToReverse.totalRefund,
+              type: 'income',
+              accountId: reverseAccountId,
+              accountName: account.name,
+              locationId: returnToReverse.locationId || null,
+              locationName: locations.find(l => l.id === returnToReverse.locationId)?.name || null,
+              category: 'Sales',
+              description: `Reverse Return: Cancelled refund from Return #${(returnToReverse.id || '').substring(0, 8)}`,
+              timestamp: nowTs,
+              createdBy: profile?.id || 'anonymous',
+              createdByName: profile?.name || 'Staff',
+              accountBalance: (account.balance || 0) + returnToReverse.totalRefund,
+            });
+          }
 
-      await logAction(
-        profile, 
-        'VOID_RETURN', 
-        `Voided Return #${(returnToReverse.id || '').substring(0, 8)} for Sale #${(returnToReverse.originalSaleId || '').substring(0, 8)}: Stock decremented & refunded amount of ${settings.currency}${returnToReverse.totalRefund.toFixed(2)} adjusted`, 
-        returnToReverse.id, 
-        'return'
-      );
+          for (const item of returnToReverse.items) {
+            const prodId = item.productId || (item as any).id;
+            if (item.restock && prodId) {
+              const productRef = doc(db, 'products', prodId);
+              const stockUpdates: Record<string, any> = {
+                stock: increment(-item.quantity),
+                updatedAt: nowTs,
+              };
+              if (returnToReverse.locationId) {
+                stockUpdates[`stocks.${returnToReverse.locationId}`] = increment(-item.quantity);
+              }
+              batch.update(productRef, stockUpdates);
+            }
+          }
 
-      toast.success('Return transaction reversed successfully.');
-      setIsReverseDialogOpen(false);
-      setReturnToReverse(null);
-      setSelectedReturn(null);
-    } catch (error: any) {
-      if (isQuotaOrNetworkError(error)) {
-        await enqueueTransaction({
+          const saleRef = doc(db, 'sales', returnToReverse.originalSaleId);
+          const saleSnap = await getDoc(saleRef);
+          if (saleSnap.exists()) {
+            const saleData = saleSnap.data() as Sale;
+            const updatedItems = (saleData.items || []).map(item => {
+              const returnedItem = returnToReverse.items?.find(
+                (i: any) => (i.productId || i.id) === (item.productId || (item as any).id)
+              );
+              if (returnedItem) {
+                const currentReturned = item.returnedQuantity || 0;
+                return {
+                  ...item,
+                  returnedQuantity: Math.max(0, currentReturned - returnedItem.quantity),
+                };
+              }
+              return item;
+            });
+
+            const hasAnyReturnsLeft = updatedItems.some(i => (i.returnedQuantity || 0) > 0);
+            batch.update(saleRef, {
+              items: updatedItems,
+              status: hasAnyReturnsLeft ? 'partially_returned' : 'completed',
+              updatedAt: nowTs,
+            });
+          } else {
+            batch.update(saleRef, {
+              status: 'completed',
+              updatedAt: nowTs,
+            });
+          }
+
+          const returnRef = doc(db, 'returnTransactions', returnToReverse.id);
+          batch.update(returnRef, {
+            status: 'voided',
+            updatedAt: nowTs,
+          });
+
+          await batch.commit();
+        },
+        buildZeroReadSteps: () => buildReverseReturnSteps(),
+        queueMeta: {
           id: `reverse_return_${returnToReverse.id}`,
           txType: 'reverse_return',
-          mode: 'live_action',
           title: `Reverse Return #${(returnToReverse.id || '').substring(0, 8)}`,
-          summary: `Sale #${(returnToReverse.originalSaleId || '').substring(0, 8)} • Will run live stock check`,
+          summary: `Sale #${(returnToReverse.originalSaleId || '').substring(0, 8)}`,
           amount: Number(returnToReverse.totalRefund || 0),
           locationId: returnToReverse.locationId || null,
           locationName: locations.find(l => l.id === returnToReverse.locationId)?.name || null,
           createdBy: profile?.id || 'anonymous',
           createdByName: profile?.name || 'Staff',
-          actionPayload: {
-            returnId: returnToReverse.id,
-            reverseAccountId: reverseAccountId || null,
-            reverseAccountName: account?.name || null,
-            locationName: locations.find(l => l.id === returnToReverse.locationId)?.name || null,
-            profileId: profile?.id || 'anonymous',
-            profileName: profile?.name || 'Staff',
-          },
-          lastError: isQuotaError(error)
-            ? 'Queued safely — requires live read before reversing return.'
-            : 'Saved while offline — will execute when online.',
-        });
-        toast.warning('Return reversal queued locally — will execute once database refreshes.');
-        setIsReverseDialogOpen(false);
-        setReturnToReverse(null);
-        setSelectedReturn(null);
-        return;
+        },
+      });
+
+      if (writeRes.outcome !== 'queued') {
+        await logAction(
+          profile,
+          'VOID_RETURN',
+          `Voided Return #${(returnToReverse.id || '').substring(0, 8)} for Sale #${(returnToReverse.originalSaleId || '').substring(0, 8)}: Stock decremented & refunded amount of ${settings.currency}${returnToReverse.totalRefund.toFixed(2)} adjusted`,
+          returnToReverse.id,
+          'return'
+        );
       }
+
+      if (writeRes.outcome === 'queued') {
+        toast.warning('Return reversal saved locally — click Upload on Home once write limit resets.');
+      } else if (writeRes.outcome === 'zero_read_write') {
+        toast.success('Return transaction reversed successfully (read-free mode).');
+      } else {
+        toast.success('Return transaction reversed successfully.');
+      }
+
+      setIsReverseDialogOpen(false);
+      setReturnToReverse(null);
+      setSelectedReturn(null);
+    } catch (error: any) {
       console.error("Error reversing return:", error);
       toast.error('Failed to reverse return transaction.');
     } finally {

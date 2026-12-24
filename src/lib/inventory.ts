@@ -744,3 +744,105 @@ export async function executeZeroReadSaleBatch(params: {
   };
 }
 
+/**
+ * Builds zero-read writeBatch steps to void a sale (used automatically when the
+ * daily read threshold is hit or when queueing after a write-limit/offline failure).
+ */
+export function buildVoidSaleQueueSteps(params: {
+  saleToVoid: Sale;
+  voidAccountId: string;
+  profile: UserProfile | null;
+  locations: Location[];
+  accounts: any[];
+}): SyncOperationStep[] {
+  const { saleToVoid, voidAccountId, profile, locations, accounts } = params;
+  const targetSaleId = saleToVoid.id || '';
+  const nowTs = Timestamp.now();
+  const steps: SyncOperationStep[] = [];
+
+  const wasStockDeducted = saleToVoid.stockDeducted !== false;
+  const locationId = saleToVoid.locationId;
+
+  if (wasStockDeducted && locationId) {
+    const productQuantitiesToReturn = new Map<string, number>();
+    for (const item of saleToVoid.items || []) {
+      const prodId = item.productId || (item as any).id;
+      if (!prodId) continue;
+      const returnedQty = Number(item.returnedQuantity || 0);
+      const netQtyToReturn = Math.max(0, Number(item.quantity || 0) - returnedQty);
+      if (netQtyToReturn <= 0) continue;
+      productQuantitiesToReturn.set(
+        prodId,
+        (productQuantitiesToReturn.get(prodId) || 0) + netQtyToReturn
+      );
+    }
+
+    for (const [prodId, netQtyToReturn] of productQuantitiesToReturn.entries()) {
+      steps.push({
+        kind: 'update',
+        collection: 'products',
+        docId: prodId,
+        data: {
+          stock: fsIncrement(netQtyToReturn),
+          [`stocks.${locationId}`]: fsIncrement(netQtyToReturn),
+          updatedAt: nowTs,
+        },
+      });
+    }
+  }
+
+  steps.push({
+    kind: 'update',
+    collection: 'sales',
+    docId: targetSaleId,
+    data: {
+      status: 'voided',
+      stockDeducted: false,
+      updatedAt: nowTs,
+    },
+  });
+
+  if (voidAccountId) {
+    const account = accounts.find((a) => a.id === voidAccountId);
+    const saleTotal = Number(saleToVoid.total || 0);
+    const newBalance = Number(account?.balance || 0) - saleTotal;
+    const displayId = targetSaleId.substring(0, 8);
+    const finId = generateFirestoreDocId('financialTransactions');
+
+    steps.push({
+      kind: 'update',
+      collection: 'accounts',
+      docId: voidAccountId,
+      data: {
+        balance: fsIncrement(-saleTotal),
+        lastUpdated: nowTs,
+      },
+    });
+
+    steps.push({
+      kind: 'set',
+      collection: 'financialTransactions',
+      docId: finId,
+      data: {
+        amount: saleTotal,
+        type: 'expense',
+        accountId: voidAccountId,
+        accountName: account?.name || 'Account',
+        locationId: saleToVoid.locationId || null,
+        locationName: locations.find((l) => l.id === saleToVoid.locationId)?.name || null,
+        category: 'Sales Refund / Void',
+        description: `Voided Sale #${displayId} (${saleToVoid.customerDetails?.name || 'Walk-In'})`,
+        reference: targetSaleId,
+        saleId: targetSaleId,
+        timestamp: nowTs,
+        createdBy: profile?.id || 'anonymous',
+        createdByName: profile?.name || 'Staff',
+        accountBalance: newBalance,
+      },
+    });
+  }
+
+  return steps;
+}
+
+

@@ -66,7 +66,8 @@ import { MapPin, Coins } from 'lucide-react';
 import { logAction } from '@/lib/audit';
 import { toSafeDate } from '@/lib/firestore-utils';
 import { reconcileSystemData } from '@/lib/reconciliation';
-import { authoritativeVoidSale } from '@/lib/inventory';
+import { authoritativeVoidSale, buildVoidSaleQueueSteps } from '@/lib/inventory';
+import { executeUniformWrite } from '@/lib/syncQueue';
 import { motion } from 'motion/react';
 import { 
   Dialog, 
@@ -1554,16 +1555,46 @@ ${profile?.name || 'Vape Avenue Admin'}`;
           return;
         }
 
-        const res = await authoritativeVoidSale({
-          saleToVoid,
-          voidAccountId: revertAccountId || '',
-          profile,
-          locations,
-          accounts
+        const writeRes = await executeUniformWrite({
+          runWithReads: () =>
+            authoritativeVoidSale({
+              saleToVoid,
+              voidAccountId: revertAccountId || '',
+              profile,
+              locations,
+              accounts,
+            }),
+          buildZeroReadSteps: () =>
+            buildVoidSaleQueueSteps({
+              saleToVoid,
+              voidAccountId: revertAccountId || '',
+              profile,
+              locations,
+              accounts,
+            }),
+          queueMeta: {
+            id: `void_sale_${saleToVoid.id}`,
+            txType: 'void_sale',
+            title: `Void Sale #${(saleToVoid.id || '').substring(0, 8)}`,
+            summary: `Audit Log revert (${saleToVoid.customerDetails?.name || 'Walk-In'})`,
+            amount: Number(saleToVoid.total || 0),
+            locationId: saleToVoid.locationId || null,
+            locationName: locations.find(l => l.id === saleToVoid.locationId)?.name || null,
+            createdBy: profile?.id || 'anonymous',
+            createdByName: profile?.name || 'Staff',
+          },
         });
 
-        await logAction(profile, 'VOID_SALE', `Voided sale: ${saleToVoid.id} via Audit Log reversion`, saleToVoid.id, 'sale');
-        toast.success(res.message || 'Sale successfully voided. Stock returned, account deducted.');
+        if (writeRes.outcome === 'queued') {
+          toast.warning('Sale void saved locally — click Upload on Home once write limit resets.');
+        } else {
+          await logAction(profile, 'VOID_SALE', `Voided sale: ${saleToVoid.id} via Audit Log reversion`, saleToVoid.id, 'sale');
+          toast.success(
+            writeRes.outcome === 'zero_read_write'
+              ? 'Sale successfully voided (read-free mode). Stock returned, account deducted.'
+              : writeRes.result?.message || 'Sale successfully voided. Stock returned, account deducted.'
+          );
+        }
       }
       else if (revertLog.action === 'STOCK_ADJUSTMENT') {
         const adjSnap = await getDocs(

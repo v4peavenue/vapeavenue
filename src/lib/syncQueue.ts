@@ -700,6 +700,74 @@ export async function executeBatchSteps(steps: SyncOperationStep[]): Promise<voi
   }
 }
 
+export type UniformWriteOutcome = 'live_reads' | 'zero_read_write' | 'queued';
+
+/**
+ * Uniform database write runner across all transaction pages:
+ * 1. If the daily read threshold has NOT been hit and `runWithReads` is provided,
+ *    attempts the authoritative read-checked write.
+ * 2. If `runWithReads` hits the read threshold (or read-free mode is already active),
+ *    automatically stops issuing reads and executes `buildZeroReadSteps()` via
+ *    writeBatch directly against Firestore (still succeeds while write quota remains).
+ * 3. Queues locally in IndexedDB ONLY when the write itself fails (write threshold
+ *    reached or device is offline).
+ */
+export async function executeUniformWrite<T = void>(params: {
+  runWithReads?: () => Promise<T>;
+  buildZeroReadSteps: () => SyncOperationStep[];
+  queueMeta: Omit<EnqueueInput, 'mode' | 'steps' | 'lastError'>;
+}): Promise<{
+  outcome: UniformWriteOutcome;
+  result?: T;
+  steps?: SyncOperationStep[];
+}> {
+  const { runWithReads, buildZeroReadSteps, queueMeta } = params;
+  let useZeroRead = !runWithReads || isReadQuotaLimitActive();
+
+  const enqueueWriteOnly = async (err: any, steps: SyncOperationStep[]) => {
+    await enqueueTransaction({
+      ...queueMeta,
+      mode: 'batch',
+      steps,
+      lastError: isQuotaError(err)
+        ? 'Write limit reached. Saved locally for manual upload.'
+        : 'Saved while offline. Upload manually when reconnected.',
+    });
+  };
+
+  if (!useZeroRead && runWithReads) {
+    try {
+      const result = await runWithReads();
+      return { outcome: 'live_reads', result };
+    } catch (err: any) {
+      if (isReadQuotaError(err)) {
+        markReadQuotaHit(
+          'Daily read threshold reached. Live reads are paused — saving using write-only mode.'
+        );
+        useZeroRead = true;
+      } else if (isQuotaOrNetworkError(err)) {
+        const steps = buildZeroReadSteps();
+        await enqueueWriteOnly(err, steps);
+        return { outcome: 'queued', steps };
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const steps = buildZeroReadSteps();
+  try {
+    await executeBatchSteps(steps);
+    return { outcome: 'zero_read_write', steps };
+  } catch (writeErr: any) {
+    if (!isQuotaOrNetworkError(writeErr)) {
+      throw writeErr;
+    }
+    await enqueueWriteOnly(writeErr, steps);
+    return { outcome: 'queued', steps };
+  }
+}
+
 // Built-in live action handler for transfer reversal / deletion (reads strictly before writes)
 async function executeBuiltInTransferAction(payload: Record<string, any>): Promise<void> {
   const { targetId, mode, profileId, profileName } = payload;

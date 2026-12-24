@@ -54,15 +54,9 @@ import {
 } from '@/lib/reportCache';
 import { GuardrailCacheInfo } from '@/components/DateRangeQueryGuardrail';
 import {
-  enqueueTransaction,
-  executeBatchSteps,
+  executeUniformWrite,
   fsIncrement,
   generateFirestoreDocId,
-  isQuotaError,
-  isQuotaOrNetworkError,
-  isReadQuotaError,
-  isReadQuotaLimitActive,
-  markReadQuotaHit,
   SyncOperationStep,
 } from '@/lib/syncQueue';
 
@@ -447,12 +441,12 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
     };
 
     try {
-      let useZeroRead = isReadQuotaLimitActive();
-      let txResult: { transId: string; sourceName: string; destName: string; newTransfer: Transaction } | null = null;
+      const built = buildZeroReadTransferPayload();
+      if (built === 'insufficient' || !built) return;
 
-      if (!useZeroRead) {
-        try {
-          txResult = await runTransaction(db, async (transaction) => {
+      const writeRes = await executeUniformWrite({
+        runWithReads: () =>
+          runTransaction(db, async (transaction) => {
             const sourceRef = doc(db, 'accounts', sourceAccountId);
             const destRef = doc(db, 'accounts', destAccountId);
 
@@ -483,16 +477,8 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
               transferDescription.trim() || `Fund transfer from ${sourceData.name} to ${destData.name}`;
 
             // 2. ALL WRITES AFTER READS
-            transaction.update(sourceRef, {
-              balance: newSourceBalance,
-              lastUpdated: now,
-            });
-
-            transaction.update(destRef, {
-              balance: newDestBalance,
-              lastUpdated: now,
-            });
-
+            transaction.update(sourceRef, { balance: newSourceBalance, lastUpdated: now });
+            transaction.update(destRef, { balance: newDestBalance, lastUpdated: now });
             transaction.set(transRef, {
               amount,
               type: 'transfer',
@@ -532,71 +518,43 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
                 destAccountBalance: newDestBalance,
               } as Transaction,
             };
-          });
-        } catch (txErr: any) {
-          if (isReadQuotaError(txErr)) {
-            markReadQuotaHit(
-              'Daily read threshold reached. Live reads are paused — transfers save using write-only mode.'
-            );
-            useZeroRead = true;
-          } else {
-            throw txErr;
-          }
-        }
+          }),
+        buildZeroReadSteps: () => built.steps,
+        queueMeta: {
+          id: `transfer_${built.transId}`,
+          txType: 'fund_transfer',
+          title: `Transfer • ${built.sourceAcc.name} → ${built.destAcc.name}`,
+          summary: built.description,
+          amount,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || user?.email || 'Staff',
+        },
+      });
+
+      const txToRecord = writeRes.result?.newTransfer || built.newTransfer;
+      await recordLocalTransferUi(txToRecord);
+
+      if (writeRes.outcome === 'queued') {
+        toast.warning('Transfer saved locally — click Upload on Home once write limit resets.');
+        return;
       }
 
-      if (useZeroRead) {
-        const built = buildZeroReadTransferPayload();
-        if (built === 'insufficient' || !built) return;
-        await executeBatchSteps(built.steps);
-        txResult = {
-          transId: built.transId,
-          sourceName: built.sourceAcc.name,
-          destName: built.destAcc.name,
-          newTransfer: built.newTransfer,
-        };
-      }
-
-      if (txResult) {
-        await recordLocalTransferUi(txResult.newTransfer);
-        await logAction(
-          profile,
-          'FUND_TRANSFER',
-          `Transferred ${settings.currency}${amount.toLocaleString(undefined, { minimumFractionDigits: 2 })} from ${txResult.sourceName} to ${txResult.destName}`,
-          txResult.transId,
-          'transaction'
-        );
-        toast.success(
-          useZeroRead
-            ? 'Funds transferred successfully (read-free mode)!'
-            : 'Funds transferred successfully!'
-        );
-      }
+      const logTransId = writeRes.result?.transId || built.transId;
+      const logSrc = writeRes.result?.sourceName || built.sourceAcc.name;
+      const logDst = writeRes.result?.destName || built.destAcc.name;
+      await logAction(
+        profile,
+        'FUND_TRANSFER',
+        `Transferred ${settings.currency}${amount.toLocaleString(undefined, { minimumFractionDigits: 2 })} from ${logSrc} to ${logDst}`,
+        logTransId,
+        'transaction'
+      );
+      toast.success(
+        writeRes.outcome === 'zero_read_write'
+          ? 'Funds transferred successfully (read-free mode)!'
+          : 'Funds transferred successfully!'
+      );
     } catch (error: any) {
-      if (isQuotaOrNetworkError(error)) {
-        const built = buildZeroReadTransferPayload();
-        if (built === 'insufficient') return;
-        if (built) {
-          await enqueueTransaction({
-            id: `transfer_${built.transId}`,
-            txType: 'fund_transfer',
-            mode: 'batch',
-            title: `Transfer • ${built.sourceAcc.name} → ${built.destAcc.name}`,
-            summary: built.description,
-            amount,
-            createdBy: profile?.id || 'anonymous',
-            createdByName: profile?.name || user?.email || 'Staff',
-            steps: built.steps,
-            lastError: isQuotaError(error)
-              ? 'Database daily limit reached. Saved locally for manual upload.'
-              : 'Saved while offline. Upload manually when reconnected.',
-          });
-
-          await recordLocalTransferUi(built.newTransfer);
-          toast.warning('Transfer saved locally — click Upload on Home once database limit resets.');
-          return;
-        }
-      }
       console.error('Failed to complete transfer:', error);
       toast.error(error?.message || 'Failed to complete transfer');
     } finally {
@@ -623,89 +581,141 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
 
     try {
       const targetId = selectedTransfer.id;
-      const mode = selectedTransfer.status === 'reversed' ? 'delete' : actionMode;
+      const alreadyReversedLocal = selectedTransfer.status === 'reversed';
+      const mode = alreadyReversedLocal ? 'delete' : actionMode;
+      const localAmount = Number(selectedTransfer.amount || 0);
+      const localSrcId = selectedTransfer.accountId;
+      const localDstId = selectedTransfer.toAccountId;
 
-      const outcome = await runTransaction(db, async (transaction) => {
-        const transRef = doc(db, 'financialTransactions', targetId);
-
-        // 1. READ TRANSFER DOC FIRST
-        const transSnap = await transaction.get(transRef);
-        if (!transSnap.exists()) {
-          throw new Error('Transfer record no longer exists.');
-        }
-
-        const txData = transSnap.data() as Transaction;
-        const alreadyReversed = txData.status === 'reversed';
-        const amount = Number(txData.amount || 0);
-        const srcId = txData.accountId;
-        const dstId = txData.toAccountId;
-
-        if (mode === 'reverse' && alreadyReversed) {
-          throw new Error('This transfer has already been reversed.');
-        }
-
-        // If deleting an already-reversed transfer, just remove the record without touching balances again
-        if (mode === 'delete' && alreadyReversed) {
-          transaction.delete(transRef);
-          return {
-            mode: 'delete_reversed' as const,
-            amount,
-            sourceName: txData.accountName || 'Source',
-            destName: txData.toAccountName || 'Destination',
-          };
-        }
-
-        if (!srcId || !dstId) {
-          throw new Error('Transfer record is missing source or destination account information.');
-        }
-
-        const sourceRef = doc(db, 'accounts', srcId);
-        const destRef = doc(db, 'accounts', dstId);
-
-        // 2. READ BOTH ACCOUNT DOCS BEFORE ANY WRITES
-        const sourceSnap = await transaction.get(sourceRef);
-        const destSnap = await transaction.get(destRef);
-
-        if (!sourceSnap.exists() || !destSnap.exists()) {
-          throw new Error('One or both linked financial accounts no longer exist.');
-        }
-
-        const sourceData = sourceSnap.data() as FinancialAccount;
-        const destData = destSnap.data() as FinancialAccount;
+      const buildTransferActionSteps = (): SyncOperationStep[] => {
         const now = Timestamp.now();
-
-        const restoredSourceBalance = Number(sourceData.balance || 0) + amount;
-        const adjustedDestBalance = Number(destData.balance || 0) - amount;
-
-        // 3. ALL WRITES AFTER READS
-        transaction.update(sourceRef, {
-          balance: restoredSourceBalance,
-          lastUpdated: now,
-        });
-
-        transaction.update(destRef, {
-          balance: adjustedDestBalance,
-          lastUpdated: now,
-        });
-
+        if (mode === 'delete' && alreadyReversedLocal) {
+          return [{ kind: 'delete', collection: 'financialTransactions', docId: targetId }];
+        }
+        const steps: SyncOperationStep[] = [];
+        if (localSrcId && localDstId) {
+          steps.push({
+            kind: 'update',
+            collection: 'accounts',
+            docId: localSrcId,
+            data: { balance: fsIncrement(localAmount), lastUpdated: now },
+          });
+          steps.push({
+            kind: 'update',
+            collection: 'accounts',
+            docId: localDstId,
+            data: { balance: fsIncrement(-localAmount), lastUpdated: now },
+          });
+        }
         if (mode === 'reverse') {
-          transaction.update(transRef, {
-            status: 'reversed',
-            reversedAt: now,
-            reversedBy: profile?.id || 'anonymous',
-            reversedByName: profile?.name || user?.email || 'Admin',
+          steps.push({
+            kind: 'update',
+            collection: 'financialTransactions',
+            docId: targetId,
+            data: {
+              status: 'reversed',
+              reversedAt: now,
+              reversedBy: profile?.id || 'anonymous',
+              reversedByName: profile?.name || user?.email || 'Admin',
+            },
           });
         } else {
-          transaction.delete(transRef);
+          steps.push({ kind: 'delete', collection: 'financialTransactions', docId: targetId });
         }
+        return steps;
+      };
 
-        return {
-          mode,
-          amount,
-          sourceName: sourceData.name || txData.accountName || 'Source',
-          destName: destData.name || txData.toAccountName || 'Destination',
-        };
+      const writeRes = await executeUniformWrite({
+        runWithReads: () =>
+          runTransaction(db, async (transaction) => {
+            const transRef = doc(db, 'financialTransactions', targetId);
+            const transSnap = await transaction.get(transRef);
+            if (!transSnap.exists()) {
+              throw new Error('Transfer record no longer exists.');
+            }
+
+            const txData = transSnap.data() as Transaction;
+            const alreadyReversed = txData.status === 'reversed';
+            const amount = Number(txData.amount || 0);
+            const srcId = txData.accountId;
+            const dstId = txData.toAccountId;
+
+            if (mode === 'reverse' && alreadyReversed) {
+              throw new Error('This transfer has already been reversed.');
+            }
+
+            if (mode === 'delete' && alreadyReversed) {
+              transaction.delete(transRef);
+              return {
+                mode: 'delete_reversed' as const,
+                amount,
+                sourceName: txData.accountName || 'Source',
+                destName: txData.toAccountName || 'Destination',
+              };
+            }
+
+            if (!srcId || !dstId) {
+              throw new Error('Transfer record is missing source or destination account information.');
+            }
+
+            const sourceRef = doc(db, 'accounts', srcId);
+            const destRef = doc(db, 'accounts', dstId);
+            const sourceSnap = await transaction.get(sourceRef);
+            const destSnap = await transaction.get(destRef);
+
+            if (!sourceSnap.exists() || !destSnap.exists()) {
+              throw new Error('One or both linked financial accounts no longer exist.');
+            }
+
+            const sourceData = sourceSnap.data() as FinancialAccount;
+            const destData = destSnap.data() as FinancialAccount;
+            const now = Timestamp.now();
+
+            transaction.update(sourceRef, {
+              balance: Number(sourceData.balance || 0) + amount,
+              lastUpdated: now,
+            });
+            transaction.update(destRef, {
+              balance: Number(destData.balance || 0) - amount,
+              lastUpdated: now,
+            });
+
+            if (mode === 'reverse') {
+              transaction.update(transRef, {
+                status: 'reversed',
+                reversedAt: now,
+                reversedBy: profile?.id || 'anonymous',
+                reversedByName: profile?.name || user?.email || 'Admin',
+              });
+            } else {
+              transaction.delete(transRef);
+            }
+
+            return {
+              mode,
+              amount,
+              sourceName: sourceData.name || txData.accountName || 'Source',
+              destName: destData.name || txData.toAccountName || 'Destination',
+            };
+          }),
+        buildZeroReadSteps: buildTransferActionSteps,
+        queueMeta: {
+          id: `transfer_action_${selectedTransfer.id}_${mode}`,
+          txType: 'transfer_action',
+          title: `${mode === 'reverse' ? 'Reverse' : 'Delete'} Transfer • ${selectedTransfer.accountName || 'Source'} → ${selectedTransfer.toAccountName || 'Dest'}`,
+          summary: `${selectedTransfer.description || 'Fund transfer'}`,
+          amount: localAmount,
+          createdBy: profile?.id || 'anonymous',
+          createdByName: profile?.name || user?.email || 'Admin',
+        },
       });
+
+      const outcome = writeRes.result || {
+        mode: mode === 'delete' && alreadyReversedLocal ? ('delete_reversed' as const) : mode,
+        amount: localAmount,
+        sourceName: selectedTransfer.accountName || 'Source',
+        destName: selectedTransfer.toAccountName || 'Destination',
+      };
 
       const activeKey = buildReportCacheKey('transfers', activeRange);
       if (outcome.mode === 'reverse') {
@@ -723,29 +733,6 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
             setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
           }
         });
-        await logAction(
-          profile,
-          'REVERSE_TRANSFER',
-          `Reversed transfer of ${settings.currency}${outcome.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })} (${outcome.sourceName} ← ${outcome.destName})`,
-          targetId,
-          'transaction'
-        );
-        toast.success('Transfer reversed and account balances restored.');
-      } else if (outcome.mode === 'delete_reversed') {
-        setTransfers((prev) => prev.filter((t) => t.id !== targetId));
-        await patchCachedReport<Transaction[]>(activeKey, (prev) => prev.filter((t) => t.id !== targetId)).then((updated) => {
-          if (updated) {
-            setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
-          }
-        });
-        await logAction(
-          profile,
-          'DELETE_TRANSFER',
-          `Deleted already-reversed transfer record (${settings.currency}${outcome.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}: ${outcome.sourceName} → ${outcome.destName})`,
-          targetId,
-          'transaction'
-        );
-        toast.success('Reversed transfer record deleted.');
       } else {
         setTransfers((prev) => prev.filter((t) => t.id !== targetId));
         await patchCachedReport<Transaction[]>(activeKey, (prev) => prev.filter((t) => t.id !== targetId)).then((updated) => {
@@ -753,45 +740,46 @@ export const TransfersTab: React.FC<TransfersTabProps> = ({ accounts }) => {
             setCacheInfo({ savedAt: updated.savedAt, recordCount: updated.recordCount, hitSafetyCap: updated.hitSafetyCap });
           }
         });
-        await logAction(
-          profile,
-          'DELETE_TRANSFER',
-          `Deleted transfer and restored balances: ${settings.currency}${outcome.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })} (${outcome.sourceName} ← ${outcome.destName})`,
-          targetId,
-          'transaction'
+      }
+
+      if (writeRes.outcome === 'queued') {
+        toast.warning(
+          `Transfer ${mode === 'reverse' ? 'reversal' : 'deletion'} saved locally — click Upload on Home once write limit resets.`
         );
-        toast.success('Transfer deleted and account balances restored.');
+      } else {
+        const readFreeSuffix = writeRes.outcome === 'zero_read_write' ? ' (read-free mode)' : '';
+        if (outcome.mode === 'reverse') {
+          await logAction(
+            profile,
+            'REVERSE_TRANSFER',
+            `Reversed transfer of ${settings.currency}${outcome.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })} (${outcome.sourceName} ← ${outcome.destName})`,
+            targetId,
+            'transaction'
+          );
+          toast.success(`Transfer reversed and account balances restored${readFreeSuffix}.`);
+        } else if (outcome.mode === 'delete_reversed') {
+          await logAction(
+            profile,
+            'DELETE_TRANSFER',
+            `Deleted already-reversed transfer record (${settings.currency}${outcome.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}: ${outcome.sourceName} → ${outcome.destName})`,
+            targetId,
+            'transaction'
+          );
+          toast.success(`Reversed transfer record deleted${readFreeSuffix}.`);
+        } else {
+          await logAction(
+            profile,
+            'DELETE_TRANSFER',
+            `Deleted transfer and restored balances: ${settings.currency}${outcome.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })} (${outcome.sourceName} ← ${outcome.destName})`,
+            targetId,
+            'transaction'
+          );
+          toast.success(`Transfer deleted and account balances restored${readFreeSuffix}.`);
+        }
       }
 
       setSelectedTransfer(null);
     } catch (error: any) {
-      if (isQuotaOrNetworkError(error) && selectedTransfer) {
-        const mode = selectedTransfer.status === 'reversed' ? 'delete' : actionMode;
-        await enqueueTransaction({
-          id: `transfer_action_${selectedTransfer.id}_${mode}`,
-          txType: 'transfer_action',
-          mode: 'live_action',
-          title: `${mode === 'reverse' ? 'Reverse' : 'Delete'} Transfer • ${selectedTransfer.accountName || 'Source'} → ${selectedTransfer.toAccountName || 'Dest'}`,
-          summary: `${selectedTransfer.description || 'Fund transfer'} • Will verify live balances first`,
-          amount: Number(selectedTransfer.amount || 0),
-          createdBy: profile?.id || 'anonymous',
-          createdByName: profile?.name || user?.email || 'Admin',
-          actionPayload: {
-            targetId: selectedTransfer.id,
-            mode,
-            profileId: profile?.id || 'anonymous',
-            profileName: profile?.name || user?.email || 'Admin',
-          },
-          lastError: isQuotaError(error)
-            ? 'Queued safely — requires live balance check before reversing.'
-            : 'Saved while offline — will verify balances once reconnected.',
-        });
-        toast.warning(
-          `Transfer ${mode === 'reverse' ? 'reversal' : 'deletion'} queued locally — will run once database refreshes.`
-        );
-        setSelectedTransfer(null);
-        return;
-      }
       console.error('Failed to reverse/delete transfer:', error);
       toast.error(error?.message || 'Failed to update transfer');
     } finally {

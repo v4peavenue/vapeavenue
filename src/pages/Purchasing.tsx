@@ -22,6 +22,7 @@ import {
 import { db } from '@/lib/firebase';
 import {
   enqueueTransaction,
+  executeUniformWrite,
   fsArrayUnion,
   fsIncrement,
   generateFirestoreDocId,
@@ -582,116 +583,121 @@ export const Purchasing: React.FC = () => {
 
     setIsVoiding(true);
     try {
-      const batch = writeBatch(db);
+      const writeRes = await executeUniformWrite({
+        buildZeroReadSteps: () => {
+          const nowTs = Timestamp.now();
+          const steps: SyncOperationStep[] = [];
 
-      if (po.status === 'received') {
-        // Reverse stock addition
-        for (const item of po.items) {
-          const productRef = doc(db, 'products', item.productId);
-          batch.update(productRef, {
-            stock: increment(-item.quantity),
-            [`stocks.${po.locationId}`]: increment(-item.quantity)
-          });
-        }
-      }
-
-      // Update PO status
-      const poRef = doc(db, 'purchaseOrders', po.id);
-      batch.update(poRef, {
-        status: 'cancelled',
-        updatedAt: Timestamp.now()
-      });
-
-      // Reverse financial account decrement if it was received
-      if (po.status === 'received') {
-        if (po.isSplitPayment && po.paymentSplits) {
-          for (const split of po.paymentSplits) {
-            const account = accounts.find(a => a.id === split.methodId);
-            if (account) {
-              const accountRef = doc(db, 'accounts', split.methodId);
-              batch.update(accountRef, {
-                balance: increment(split.amount),
-                lastUpdated: Timestamp.now()
-              });
-              
-              const currentBalance = account?.balance || 0;
-              const newBalance = currentBalance + split.amount;
-
-              await addDoc(collection(db, 'financialTransactions'), {
-                amount: split.amount,
-                type: 'income',
-                accountId: split.methodId,
-                accountName: split.methodName || account.name || 'Unknown',
-                locationId: po.locationId || null,
-                category: 'Supplies',
-                description: `Voided Stock Purchase (Split): PO #${po.poNumber}`,
-                timestamp: Timestamp.now(),
-                createdBy: profile?.id || 'anonymous',
-                createdByName: profile?.name || 'Staff',
-                accountBalance: newBalance
+          if (po.status === 'received') {
+            for (const item of po.items) {
+              steps.push({
+                kind: 'update',
+                collection: 'products',
+                docId: item.productId,
+                data: {
+                  stock: fsIncrement(-item.quantity),
+                  [`stocks.${po.locationId}`]: fsIncrement(-item.quantity),
+                  updatedAt: nowTs,
+                },
               });
             }
           }
-        } else if (po.paymentAccountId) {
-          const account = accounts.find(a => a.id === po.paymentAccountId);
-          const currentBalance = account?.balance || 0;
-          const newBalance = currentBalance + (po.totalAmount ?? 0);
 
-          const accountRef = doc(db, 'accounts', po.paymentAccountId);
-          batch.update(accountRef, {
-            balance: increment(po.totalAmount ?? 0),
-            lastUpdated: Timestamp.now()
+          steps.push({
+            kind: 'update',
+            collection: 'purchaseOrders',
+            docId: po.id,
+            data: {
+              status: 'cancelled',
+              updatedAt: nowTs,
+            },
           });
 
-          // Create financial transaction record (reversed expense)
-          await addDoc(collection(db, 'financialTransactions'), {
-            amount: Number(po.totalAmount),
-            type: 'income',
-            accountId: po.paymentAccountId,
-            accountName: account?.name || 'Unknown',
-            locationId: po.locationId || null,
-            locationName: locations.find(l => l.id === po.locationId)?.name || null,
-            category: 'Supplies',
-            description: `Voided Stock Purchase: PO #${po.poNumber}`,
-            timestamp: Timestamp.now(),
-            createdBy: profile?.id || 'anonymous',
-            createdByName: profile?.name || 'Staff',
-            accountBalance: newBalance
-          });
-        }
-      }
+          if (po.status === 'received') {
+            if (po.isSplitPayment && po.paymentSplits) {
+              for (const split of po.paymentSplits) {
+                const account = accounts.find(a => a.id === split.methodId);
+                if (!account) continue;
+                const newBalance = (account.balance || 0) + split.amount;
+                steps.push({
+                  kind: 'update',
+                  collection: 'accounts',
+                  docId: split.methodId,
+                  data: { balance: fsIncrement(split.amount), lastUpdated: nowTs },
+                });
+                steps.push({
+                  kind: 'set',
+                  collection: 'financialTransactions',
+                  docId: generateFirestoreDocId('financialTransactions'),
+                  data: {
+                    amount: split.amount,
+                    type: 'income',
+                    accountId: split.methodId,
+                    accountName: split.methodName || account.name || 'Unknown',
+                    locationId: po.locationId || null,
+                    category: 'Supplies',
+                    description: `Voided Stock Purchase (Split): PO #${po.poNumber}`,
+                    timestamp: nowTs,
+                    createdBy: profile?.id || 'anonymous',
+                    createdByName: profile?.name || 'Staff',
+                    accountBalance: newBalance,
+                  },
+                });
+              }
+            } else if (po.paymentAccountId) {
+              const account = accounts.find(a => a.id === po.paymentAccountId);
+              const newBalance = (account?.balance || 0) + (po.totalAmount ?? 0);
+              steps.push({
+                kind: 'update',
+                collection: 'accounts',
+                docId: po.paymentAccountId,
+                data: { balance: fsIncrement(po.totalAmount ?? 0), lastUpdated: nowTs },
+              });
+              steps.push({
+                kind: 'set',
+                collection: 'financialTransactions',
+                docId: generateFirestoreDocId('financialTransactions'),
+                data: {
+                  amount: Number(po.totalAmount),
+                  type: 'income',
+                  accountId: po.paymentAccountId,
+                  accountName: account?.name || 'Unknown',
+                  locationId: po.locationId || null,
+                  locationName: locations.find(l => l.id === po.locationId)?.name || null,
+                  category: 'Supplies',
+                  description: `Voided Stock Purchase: PO #${po.poNumber}`,
+                  timestamp: nowTs,
+                  createdBy: profile?.id || 'anonymous',
+                  createdByName: profile?.name || 'Staff',
+                  accountBalance: newBalance,
+                },
+              });
+            }
+          }
 
-      await batch.commit();
-      await logAction(profile, 'VOID_PO', `Voided/Cancelled PO: ${po.poNumber}`, po.id, 'purchaseOrder');
-      toast.success(`Purchase order ${po.status === 'received' ? 'voided' : 'cancelled'} successfully`);
-      setIsViewOpen(false);
-    } catch (error: any) {
-      if (isQuotaOrNetworkError(error)) {
-        await enqueueTransaction({
+          return steps;
+        },
+        queueMeta: {
           id: `po_void_${po.id}`,
           txType: 'po_void',
-          mode: 'live_action',
           title: `${po.status === 'received' ? 'Void' : 'Cancel'} PO #${po.poNumber}`,
-          summary: `${po.supplierName || 'Supplier'} • Will verify live PO status before reversing`,
+          summary: `${po.supplierName || 'Supplier'}`,
           amount: Number(po.totalAmount || 0),
           locationId: po.locationId || null,
           locationName: locations.find(l => l.id === po.locationId)?.name || null,
           createdBy: profile?.id || 'anonymous',
           createdByName: profile?.name || 'Staff',
-          actionPayload: {
-            poId: po.id,
-            profileId: profile?.id || 'anonymous',
-            profileName: profile?.name || 'Staff',
-            locationName: locations.find(l => l.id === po.locationId)?.name || null,
-          },
-          lastError: isQuotaError(error)
-            ? 'Queued safely — requires live PO status check before reversing.'
-            : 'Saved while offline — will execute when reconnected.',
-        });
-        toast.warning('PO void queued locally — will apply once database refreshes.');
-        setIsViewOpen(false);
-        return;
+        },
+      });
+
+      if (writeRes.outcome === 'queued') {
+        toast.warning('PO void saved locally — click Upload on Home once write limit resets.');
+      } else {
+        await logAction(profile, 'VOID_PO', `Voided/Cancelled PO: ${po.poNumber}`, po.id, 'purchaseOrder');
+        toast.success(`Purchase order ${po.status === 'received' ? 'voided' : 'cancelled'} successfully`);
       }
+      setIsViewOpen(false);
+    } catch (error: any) {
       console.error("Error voiding PO:", error);
       handleFirestoreError(error, OperationType.UPDATE, 'purchaseOrders');
     } finally {
