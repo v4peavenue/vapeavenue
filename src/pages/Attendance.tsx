@@ -60,15 +60,20 @@ import {
   getCachedReport,
   getLastCachedReport,
   setCachedReport,
+  patchCachedReport,
   clearReportCache,
 } from '@/lib/reportCache';
 import {
   enqueueTransaction,
+  executeUniformWrite,
   fsServerTimestamp,
   generateFirestoreDocId,
   isQuotaError,
   isQuotaOrNetworkError,
+  isReadQuotaError,
+  markReadQuotaHit,
 } from '@/lib/syncQueue';
+import { toSafeDate } from '@/lib/firestore-utils';
 import { useAuth } from '@/contexts/AuthContext';
 import { useLocations } from '@/contexts/LocationContext';
 import { useSettings } from '@/contexts/SettingsContext';
@@ -92,7 +97,7 @@ import { toast } from 'sonner';
 import { format, isSameDay, startOfDay, endOfDay, parse, isValid, addDays, differenceInMinutes, startOfMonth, endOfMonth, eachDayOfInterval, isWeekend, isPast, isToday, parseISO } from 'date-fns';
 import { cn } from '@/lib/utils';
 import { motion } from 'motion/react';
-import { logAction } from '@/lib/audit';
+import { logAction, buildAuditLogStep } from '@/lib/audit';
 
 export const Attendance: React.FC = () => {
   const { profile, isAdmin, isManager } = useAuth();
@@ -279,14 +284,15 @@ export const Attendance: React.FC = () => {
         }
         const snap = await getDocs(query(collection(db, 'attendance'), ...constraints));
         logs = snap.docs.map(d => ({ id: d.id, ...d.data() } as AttendanceType));
-      } catch {
+      } catch (firstErr: any) {
+        if (isReadQuotaError(firstErr) || !effectiveLocationId) {
+          throw firstErr;
+        }
         const snap = await getDocs(
           query(collection(db, 'attendance'), where('date', '>=', startStr), where('date', '<=', endStr))
         );
         logs = snap.docs.map(d => ({ id: d.id, ...d.data() } as AttendanceType));
-        if (effectiveLocationId) {
-          logs = logs.filter(a => a.locationId === effectiveLocationId);
-        }
+        logs = logs.filter(a => a.locationId === effectiveLocationId);
       }
 
       logs.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
@@ -309,34 +315,59 @@ export const Attendance: React.FC = () => {
         recordCount: logs.length,
       });
       setAttCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount });
-    } catch (err) {
+    } catch (err: any) {
+      if (isReadQuotaError(err)) {
+        markReadQuotaHit('Daily read threshold reached. Live reads are paused — saving using write-only mode.');
+      }
       console.warn('Attendance: Failed to fetch attendance logs:', err);
+      throw err;
     } finally {
       setIsLoadingAttRange(false);
       setLoading(false);
     }
   };
 
-  // Restore last cached Attendance snapshot on mount (0 Firestore reads on refresh)
+  // Restore cached Attendance snapshot on mount and when branch scope changes (0 Firestore reads)
   useEffect(() => {
-    if (!profile || (!isAdmin && !isManager) || attCacheInit) return;
+    if (!profile || (!isAdmin && !isManager)) return;
     let active = true;
 
     (async () => {
-      const lastCached = await getLastCachedReport<AttendanceType[]>('attendance');
+      if (!attCacheInit) {
+        const lastCached = await getLastCachedReport<AttendanceType[]>('attendance');
+        if (!active) return;
+
+        if (lastCached && lastCached.locationId === attLocKey) {
+          setAllLogs(lastCached.payload || []);
+          setReportStartDate(lastCached.startDate);
+          setReportEndDate(lastCached.endDate);
+          setGuardrailReportStart(lastCached.startDate);
+          setGuardrailReportEnd(lastCached.endDate);
+          setIsReportGuardrailApplied(true);
+          setAttCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount });
+          setLoading(false);
+        }
+        setAttCacheInit(true);
+        return;
+      }
+
+      if (!isReportGuardrailApplied) return;
+      const cacheKey = buildReportCacheKey('attendance', {
+        locationId: attLocKey,
+        startDate: reportStartDate,
+        endDate: reportEndDate,
+      });
+      const cached = await getCachedReport<AttendanceType[]>(cacheKey);
       if (!active) return;
 
-      if (lastCached && lastCached.locationId === attLocKey) {
-        setAllLogs(lastCached.payload || []);
-        setReportStartDate(lastCached.startDate);
-        setReportEndDate(lastCached.endDate);
-        setGuardrailReportStart(lastCached.startDate);
-        setGuardrailReportEnd(lastCached.endDate);
-        setIsReportGuardrailApplied(true);
-        setAttCacheInfo({ savedAt: lastCached.savedAt, recordCount: lastCached.recordCount });
-        setLoading(false);
+      if (cached) {
+        setAllLogs(cached.payload || []);
+        setAttCacheInfo({ savedAt: cached.savedAt, recordCount: cached.recordCount });
+      } else {
+        setAllLogs([]);
+        setAttCacheInfo(null);
+        setIsReportGuardrailApplied(false);
       }
-      setAttCacheInit(true);
     })();
 
     return () => {
@@ -382,6 +413,7 @@ export const Attendance: React.FC = () => {
           const snap = await getCountFromServer(q);
           return snap.data().count || 0;
         } catch (e: any) {
+          if (isReadQuotaError(e)) throw e;
           console.warn("Composite count query failed (missing index), falling back to date range count:", e?.message);
         }
       }
@@ -394,10 +426,57 @@ export const Attendance: React.FC = () => {
       const snap = await getCountFromServer(q);
       return snap.data().count || 0;
     } catch (err: any) {
+      if (isReadQuotaError(err)) throw err;
       console.warn("calculateAttendanceDocs failed, returning 0:", err?.message);
       return 0;
     }
   };
+
+  const renderAttendanceGuardrail = (className?: string) => (
+    <div className={className}>
+      <DateRangeQueryGuardrail
+        title="ATTENDANCE DATE GUARDRAIL"
+        badgeLabel="Firestore Cost Protection"
+        description="Checks browser cache first (0 reads). Fetches attendance logs for Report, Compare, and Payslips within the chosen date range and keeps them saved across refreshes until you click Refresh or Clear Cache."
+        startDate={guardrailReportStart}
+        endDate={guardrailReportEnd}
+        onStartDateChange={setGuardrailReportStart}
+        onEndDateChange={setGuardrailReportEnd}
+        calculateDocCount={calculateAttendanceDocs}
+        onCheckCache={handleCheckAttendanceCache}
+        cacheInfo={attCacheInfo}
+        onRefreshFromCloud={fetchAttendanceFromCloud}
+        onClearCache={handleClearAttendanceCache}
+        targetEntityLabel="attendance logs"
+        locationName={activeLocationName}
+        isQueryApplied={isReportGuardrailApplied}
+        activeLoadedRange={isReportGuardrailApplied ? { start: reportStartDate, end: reportEndDate } : null}
+        onApplyQuery={fetchAttendanceFromCloud}
+        onReset={() => {
+          const now = new Date();
+          const s = format(startOfMonth(now), 'yyyy-MM-dd');
+          const e = format(endOfMonth(now), 'yyyy-MM-dd');
+          setGuardrailReportStart(s);
+          setGuardrailReportEnd(e);
+          setReportStartDate(s);
+          setReportEndDate(e);
+          setIsReportGuardrailApplied(false);
+          setAttCacheInfo(null);
+          setAllLogs([]);
+          try {
+            sessionStorage.removeItem(ATTENDANCE_CACHE_KEY);
+          } catch (err) {}
+        }}
+        disabled={isLoadingAttRange}
+        presets={[
+          { label: 'Today', key: 'today' },
+          { label: 'This Month', key: 'this_month' },
+          { label: 'Last Month', key: 'last_month' },
+          { label: 'Last 30 Days', key: 'last_30_days' }
+        ]}
+      />
+    </div>
+  );
   
   const [editingLog, setEditingLog] = useState<{
     userId: string;
@@ -475,6 +554,18 @@ export const Attendance: React.FC = () => {
       } catch {
         // ignore
       }
+    }
+    return null;
+  };
+
+  const getLogDate = (ts: any, backup?: string | null): Date | null => {
+    if (ts) {
+      const d = toSafeDate(ts);
+      if (isValid(d)) return d;
+    }
+    if (backup) {
+      const b = new Date(backup);
+      if (isValid(b)) return b;
     }
     return null;
   };
@@ -648,19 +739,28 @@ export const Attendance: React.FC = () => {
       } else {
         setCurrentUserAttendance(null);
       }
+    }, (error) => {
+      console.warn("Attendance: Error listening to today's attendance:", error);
     });
 
-    // Listen to personal history
+    // Listen to personal history (for staff this also feeds allLogs to avoid a duplicate listener)
     const qHistory = query(
       collection(db, 'attendance'),
       where('userId', '==', profile.id)
     );
     const unsubscribeHistory = onSnapshot(qHistory, (snapshot) => {
       const logs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AttendanceType));
-      logs.sort((a, b) => b.date.localeCompare(a.date));
+      logs.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
       setPersonalLogs(logs.slice(0, 10));
+      if (!isAdmin && !isManager) {
+        setAllLogs(logs);
+        setLoading(false);
+      }
     }, (error) => {
       console.warn("Attendance: Error listening to personal history:", error);
+      if (!isAdmin && !isManager) {
+        setLoading(false);
+      }
     });
 
     // Listen to all users and schedules (needed for everyone to view schedule)
@@ -676,7 +776,6 @@ export const Attendance: React.FC = () => {
       console.warn("Attendance: Error listening to schedules:", error);
     });
 
-    let unsubscribeAllLogs = () => {};
     let unsubscribeRates = () => {};
     if (isAdmin || isManager) {
       // Company-wide attendance logs are loaded on-demand via DateRangeQueryGuardrail
@@ -687,19 +786,6 @@ export const Attendance: React.FC = () => {
       }, (error) => {
         console.warn("Attendance: Error listening to staffRates:", error);
       });
-    } else if (profile?.id) {
-      unsubscribeAllLogs = onSnapshot(
-        query(collection(db, 'attendance'), where('userId', '==', profile.id)),
-        (snapshot) => {
-          setAllLogs(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AttendanceType)));
-          setLoading(false);
-        }, (error) => {
-          console.warn("Attendance: Error listening to personal attendance logs:", error);
-          setLoading(false);
-        }
-      );
-    } else {
-      setLoading(false);
     }
 
     return () => {
@@ -708,7 +794,6 @@ export const Attendance: React.FC = () => {
       unsubscribeHistory();
       unsubscribeUsers();
       unsubscribeSchedules();
-      unsubscribeAllLogs();
       unsubscribeRates();
     };
   }, [profile?.id, isAdmin, isManager]);
@@ -921,8 +1006,11 @@ export const Attendance: React.FC = () => {
 
       if (log) {
         status = 'worked';
-        if (log.timeIn && log.timeOut) {
-          const clockedDuration = differenceInMinutes(log.timeOut.toDate(), log.timeIn.toDate());
+        const logInDate = getLogDate(log.timeIn, log.timeInBackup);
+        const logOutDate = getLogDate(log.timeOut, log.timeOutBackup);
+
+        if (logInDate && logOutDate) {
+          const clockedDuration = differenceInMinutes(logOutDate, logInDate);
           actualHrs = Math.max(0, clockedDuration / 60);
           totalActualHours += actualHrs;
         }
@@ -940,10 +1028,9 @@ export const Attendance: React.FC = () => {
         const effectiveStartTime = schChange?.newStartTime || schedule?.startTime;
         const effectiveEndTime = schChange?.newEndTime || schedule?.endTime;
 
-        if (effectiveStartTime && log.timeIn) {
+        if (effectiveStartTime && logInDate) {
           const sMin = getTimeInMinutes(effectiveStartTime);
-          const timeInObj = log.timeIn.toDate();
-          const actualInMin = timeInObj.getHours() * 60 + timeInObj.getMinutes();
+          const actualInMin = logInDate.getHours() * 60 + logInDate.getMinutes();
           if (actualInMin > sMin) {
             lateMins = actualInMin - sMin;
             totalLateMinutes += lateMins;
@@ -982,11 +1069,10 @@ export const Attendance: React.FC = () => {
 
         // Base shift regular hours calculation (from scheduled start to actual/scheduled end)
         let baseRegHrs = 0;
-        if (effectiveStartTime && log.timeOut && effectiveEndTime) {
+        if (effectiveStartTime && logOutDate && effectiveEndTime) {
           const sMin = getTimeInMinutes(effectiveStartTime);
           const eMin = getTimeInMinutes(effectiveEndTime);
-          const timeOutObj = log.timeOut.toDate();
-          const actualOutMin = timeOutObj.getHours() * 60 + timeOutObj.getMinutes();
+          const actualOutMin = logOutDate.getHours() * 60 + logOutDate.getMinutes();
           const effectiveOutMin = Math.min(eMin, actualOutMin);
           const baseShiftHrs = Math.max(0, (effectiveOutMin - sMin) / 60);
           baseRegHrs = scheduledHrs > 0 ? Math.min(baseShiftHrs, scheduledHrs) : actualHrs;
@@ -1000,6 +1086,9 @@ export const Attendance: React.FC = () => {
         totalOtHours += otHrs;
       }
 
+      const safeInDate = getLogDate(log?.timeIn, log?.timeInBackup);
+      const safeOutDate = getLogDate(log?.timeOut, log?.timeOutBackup);
+
       return {
         dateStr: dayStr,
         dateFormatted: format(day, 'EEE, MMM dd'),
@@ -1011,8 +1100,8 @@ export const Attendance: React.FC = () => {
         lateMins,
         lateDeductionHrs,
         isLateDeducted,
-        timeInStr: log?.timeIn ? format(log.timeIn.toDate(), 'HH:mm') : null,
-        timeOutStr: log?.timeOut ? format(log.timeOut.toDate(), 'HH:mm') : null,
+        timeInStr: safeInDate ? format(safeInDate, 'HH:mm') : null,
+        timeOutStr: safeOutDate ? format(safeOutDate, 'HH:mm') : null,
         scheduleInStr: schChange?.newStartTime || schedule?.startTime || null,
         scheduleOutStr: schChange?.newEndTime || schedule?.endTime || null
       };
@@ -1040,14 +1129,16 @@ export const Attendance: React.FC = () => {
     try {
       const location = locations.find(l => l.id === selectedLocationId);
       const todayStr = format(new Date(), 'yyyy-MM-dd');
-      const nowIso = new Date().toISOString();
+      const nowDate = new Date();
+      const nowIso = nowDate.toISOString();
+      const nowTs = Timestamp.fromDate(nowDate);
       const attId = generateFirestoreDocId('attendance');
-      
+
       const attendanceData = {
         userId: profile.id,
-        userName: profile.name || 'Staff',
+        userName: profile.name || profile.email || 'Staff',
         date: todayStr,
-        timeIn: serverTimestamp(),
+        timeIn: nowTs,
         timeInBackup: nowIso,
         timeOut: null,
         locationId: selectedLocationId,
@@ -1055,33 +1146,69 @@ export const Attendance: React.FC = () => {
         notes: ''
       };
 
-      try {
-        await setDoc(doc(db, 'attendance', attId), attendanceData);
-        toast.success('Successfully timed in!');
-        await logAction(profile, 'TIME_IN', `Timed in at ${location?.name}`);
-      } catch (writeErr: any) {
-        if (!isQuotaOrNetworkError(writeErr)) throw writeErr;
-        await enqueueTransaction({
+      const { step: auditStep } = buildAuditLogStep(
+        profile,
+        'TIME_IN',
+        `Timed in at ${location?.name || 'Unknown'}`,
+        attId,
+        'attendance'
+      );
+
+      const { outcome } = await executeUniformWrite({
+        buildZeroReadSteps: () => [
+          {
+            kind: 'set',
+            collection: 'attendance',
+            docId: attId,
+            data: attendanceData,
+          },
+          auditStep,
+        ],
+        queueMeta: {
           id: `att_in_${attId}`,
           txType: 'attendance_in',
-          mode: 'batch',
           title: `Clock In • ${profile.name || 'Staff'}`,
           summary: `${todayStr} at ${location?.name || 'Branch'}`,
           locationId: selectedLocationId,
           locationName: location?.name || null,
           createdBy: profile.id,
           createdByName: profile.name || 'Staff',
-          steps: [{
-            kind: 'set',
-            collection: 'attendance',
-            docId: attId,
-            data: { ...attendanceData, timeIn: Timestamp.now() },
-          }],
-          lastError: isQuotaError(writeErr)
-            ? 'Database daily limit reached. Will auto-sync when refreshed.'
-            : 'Saved while offline. Will auto-sync when reconnected.',
+        },
+      });
+
+      const localRecord = { id: attId, ...attendanceData } as AttendanceType;
+      setCurrentUserAttendance(localRecord);
+      setPersonalLogs(prev => {
+        const next = [localRecord, ...prev.filter(l => l.id !== attId)];
+        next.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+        return next.slice(0, 10);
+      });
+      if ((!isAdmin && !isManager) || (isReportGuardrailApplied && todayStr >= reportStartDate && todayStr <= reportEndDate)) {
+        setAllLogs(prev => {
+          const next = [localRecord, ...prev.filter(l => l.id !== attId)];
+          next.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+          return next;
         });
-        toast.warning('Clock-in saved locally — will auto-sync when database refreshes.');
+      }
+      if ((isAdmin || isManager) && isReportGuardrailApplied && todayStr >= reportStartDate && todayStr <= reportEndDate) {
+        const cacheKey = buildReportCacheKey('attendance', {
+          locationId: attLocKey,
+          startDate: reportStartDate,
+          endDate: reportEndDate,
+        });
+        patchCachedReport<AttendanceType[]>(cacheKey, (prev) => {
+          const next = [localRecord, ...(Array.isArray(prev) ? prev : []).filter(l => l.id !== attId)];
+          next.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+          return next;
+        }).then((saved) => {
+          if (saved) setAttCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount });
+        }).catch(() => {});
+      }
+
+      if (outcome === 'queued') {
+        toast.warning('Clock-in saved locally — upload manually from Sync Queue when ready.');
+      } else {
+        toast.success('Successfully timed in!');
       }
     } catch (error) {
       console.error('Error timing in:', error);
@@ -1093,38 +1220,69 @@ export const Attendance: React.FC = () => {
     if (!currentUserAttendance || !profile) return;
 
     try {
-      const docRef = doc(db, 'attendance', currentUserAttendance.id);
-      const nowIso = new Date().toISOString();
-      try {
-        await updateDoc(docRef, {
-          timeOut: serverTimestamp(),
-          timeOutBackup: nowIso
-        });
-        toast.success('Successfully timed out!');
-        await logAction(profile, 'TIME_OUT', `Timed out from ${currentUserAttendance.locationName}`);
-      } catch (writeErr: any) {
-        if (!isQuotaOrNetworkError(writeErr)) throw writeErr;
-        await enqueueTransaction({
-          id: `att_out_${currentUserAttendance.id}`,
+      const nowDate = new Date();
+      const nowIso = nowDate.toISOString();
+      const nowTs = Timestamp.fromDate(nowDate);
+      const targetId = currentUserAttendance.id;
+
+      const { step: auditStep } = buildAuditLogStep(
+        profile,
+        'TIME_OUT',
+        `Timed out from ${currentUserAttendance.locationName || 'Unknown'}`,
+        targetId,
+        'attendance'
+      );
+
+      const { outcome } = await executeUniformWrite({
+        buildZeroReadSteps: () => [
+          {
+            kind: 'update',
+            collection: 'attendance',
+            docId: targetId,
+            data: { timeOut: nowTs, timeOutBackup: nowIso },
+          },
+          auditStep,
+        ],
+        queueMeta: {
+          id: `att_out_${targetId}`,
           txType: 'attendance_out',
-          mode: 'batch',
           title: `Clock Out • ${profile.name || 'Staff'}`,
           summary: `Out from ${currentUserAttendance.locationName || 'Branch'}`,
           locationId: currentUserAttendance.locationId || null,
           locationName: currentUserAttendance.locationName || null,
           createdBy: profile.id,
           createdByName: profile.name || 'Staff',
-          steps: [{
-            kind: 'update',
-            collection: 'attendance',
-            docId: currentUserAttendance.id,
-            data: { timeOut: Timestamp.now(), timeOutBackup: nowIso },
-          }],
-          lastError: isQuotaError(writeErr)
-            ? 'Database daily limit reached. Will auto-sync when refreshed.'
-            : 'Saved while offline. Will auto-sync when reconnected.',
+        },
+      });
+
+      const updatedRecord = {
+        ...currentUserAttendance,
+        timeOut: nowTs,
+        timeOutBackup: nowIso,
+      } as AttendanceType;
+
+      setCurrentUserAttendance(updatedRecord);
+      setPersonalLogs(prev => prev.map(l => (l.id === targetId ? { ...l, timeOut: nowTs, timeOutBackup: nowIso } : l)));
+      setAllLogs(prev => prev.map(l => (l.id === targetId ? { ...l, timeOut: nowTs, timeOutBackup: nowIso } : l)));
+      if ((isAdmin || isManager) && isReportGuardrailApplied) {
+        const cacheKey = buildReportCacheKey('attendance', {
+          locationId: attLocKey,
+          startDate: reportStartDate,
+          endDate: reportEndDate,
         });
-        toast.warning('Clock-out saved locally — will auto-sync when database refreshes.');
+        patchCachedReport<AttendanceType[]>(cacheKey, (prev) =>
+          (Array.isArray(prev) ? prev : []).map(l =>
+            l.id === targetId ? { ...l, timeOut: nowTs, timeOutBackup: nowIso } : l
+          )
+        ).then((saved) => {
+          if (saved) setAttCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount });
+        }).catch(() => {});
+      }
+
+      if (outcome === 'queued') {
+        toast.warning('Clock-out saved locally — upload manually from Sync Queue when ready.');
+      } else {
+        toast.success('Successfully timed out!');
       }
     } catch (error) {
       console.error('Error timing out:', error);
@@ -1544,14 +1702,14 @@ export const Attendance: React.FC = () => {
             },
           }],
           lastError: isQuotaError(writeErr)
-            ? 'Database daily limit reached. Will auto-sync when refreshed.'
-            : 'Saved while offline. Will auto-sync when reconnected.',
+            ? 'Write limit reached. Saved locally for manual upload.'
+            : 'Saved while offline. Upload manually when reconnected.',
         });
         queuedOffline = true;
       }
 
       if (queuedOffline) {
-        toast.warning('Request saved locally — will auto-sync when database refreshes.');
+        toast.warning('Request saved locally — upload manually from Sync Queue when ready.');
       } else {
         toast.success(initialStatus === 'approved' ? 'Request submitted and approved successfully' : 'Request submitted successfully');
       }
@@ -1699,15 +1857,17 @@ export const Attendance: React.FC = () => {
               absences++;
             }
           } else {
-            if (log.timeIn && log.timeOut) {
-              const duration = differenceInMinutes(log.timeOut.toDate(), log.timeIn.toDate());
+            const logInDate = getLogDate(log.timeIn, log.timeInBackup);
+            const logOutDate = getLogDate(log.timeOut, log.timeOutBackup);
+            if (logInDate && logOutDate) {
+              const duration = differenceInMinutes(logOutDate, logInDate);
               totalWorkMinutes += duration;
             }
 
             const effectiveStartTime = schChange?.newStartTime || schedule.startTime;
-            if (effectiveStartTime && log.timeIn) {
+            if (effectiveStartTime && logInDate) {
               const schedInMinutes = getTimeInMinutes(effectiveStartTime);
-              const actualInMinutes = log.timeIn.toDate().getHours() * 60 + log.timeIn.toDate().getMinutes();
+              const actualInMinutes = logInDate.getHours() * 60 + logInDate.getMinutes();
               if (actualInMinutes > schedInMinutes) {
                 lateMinutes += (actualInMinutes - schedInMinutes);
               }
@@ -2329,47 +2489,7 @@ export const Attendance: React.FC = () => {
 
             <TabsContent value="report">
               <div className="space-y-6">
-                <DateRangeQueryGuardrail
-                  title="ATTENDANCE REPORT DATE GUARDRAIL"
-                  badgeLabel="Firestore Cost Protection"
-                  description="Checks browser cache first (0 reads). Fetches only attendance logs within the chosen date range and keeps them saved across refreshes until you click Refresh or Clear Cache."
-                  startDate={guardrailReportStart}
-                  endDate={guardrailReportEnd}
-                  onStartDateChange={setGuardrailReportStart}
-                  onEndDateChange={setGuardrailReportEnd}
-                  calculateDocCount={calculateAttendanceDocs}
-                  onCheckCache={handleCheckAttendanceCache}
-                  cacheInfo={attCacheInfo}
-                  onRefreshFromCloud={fetchAttendanceFromCloud}
-                  onClearCache={handleClearAttendanceCache}
-                  targetEntityLabel="attendance logs"
-                  locationName={activeLocationName}
-                  isQueryApplied={isReportGuardrailApplied}
-                  activeLoadedRange={isReportGuardrailApplied ? { start: reportStartDate, end: reportEndDate } : null}
-                  onApplyQuery={fetchAttendanceFromCloud}
-                  onReset={() => {
-                    const now = new Date();
-                    const s = format(startOfMonth(now), 'yyyy-MM-dd');
-                    const e = format(endOfMonth(now), 'yyyy-MM-dd');
-                    setGuardrailReportStart(s);
-                    setGuardrailReportEnd(e);
-                    setReportStartDate(s);
-                    setReportEndDate(e);
-                    setIsReportGuardrailApplied(false);
-                    setAttCacheInfo(null);
-                    setAllLogs([]);
-                    try {
-                      sessionStorage.removeItem(ATTENDANCE_CACHE_KEY);
-                    } catch (err) {}
-                  }}
-                  disabled={isLoadingAttRange}
-                  presets={[
-                    { label: 'Today', key: 'today' },
-                    { label: 'This Month', key: 'this_month' },
-                    { label: 'Last Month', key: 'last_month' },
-                    { label: 'Last 30 Days', key: 'last_30_days' }
-                  ]}
-                />
+                {renderAttendanceGuardrail()}
 
                 <div className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-xl">
                   <table className="w-full text-left border-collapse">
@@ -2748,6 +2868,7 @@ export const Attendance: React.FC = () => {
 
             <TabsContent value="compare">
               <div className="space-y-4">
+                {(isAdmin || isManager) && renderAttendanceGuardrail()}
                 <Card className="border-none shadow-xl overflow-hidden rounded-3xl">
                   <CardHeader className="bg-slate-50/50 border-b border-slate-100">
                     <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -2972,6 +3093,8 @@ export const Attendance: React.FC = () => {
                       }
                     }
                   `}</style>
+
+                {renderAttendanceGuardrail('no-print')}
 
                 {/* Configuration controls card */}
                 <Card className="border-none shadow-xl overflow-hidden rounded-3xl no-print bg-white">

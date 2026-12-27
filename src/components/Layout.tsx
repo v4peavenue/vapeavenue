@@ -26,6 +26,7 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { useLocations } from '../contexts/LocationContext';
 import { auth, db } from '../lib/firebase';
+import { logAction } from '@/lib/audit';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
@@ -171,6 +172,22 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   }, [queuedItems, user?.uid, profile?.id, profile?.name, profile?.locationId, selectedLocationId, locations, isOnline]);
 
   const handleLogout = async () => {
+    try {
+      const actor = profile || (user ? {
+        id: user.uid,
+        email: user.email || '',
+        name: user.displayName || user.email?.split('@')[0] || 'Staff',
+        role: 'staff' as const,
+      } : null);
+      if (actor) {
+        await Promise.race([
+          logAction(actor, 'LOGOUT', 'User logged out').catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      }
+    } catch (e) {
+      console.warn("Logout audit log error:", e);
+    }
     try {
       await auth.signOut();
     } catch (e) {

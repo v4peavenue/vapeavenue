@@ -67,7 +67,7 @@ import { logAction } from '@/lib/audit';
 import { toSafeDate } from '@/lib/firestore-utils';
 import { reconcileSystemData } from '@/lib/reconciliation';
 import { authoritativeVoidSale, buildVoidSaleQueueSteps } from '@/lib/inventory';
-import { executeUniformWrite } from '@/lib/syncQueue';
+import { executeUniformWrite, isQuotaError } from '@/lib/syncQueue';
 import { motion } from 'motion/react';
 import { 
   Dialog, 
@@ -226,8 +226,13 @@ export const Settings: React.FC = () => {
         hitSafetyCap: snap.docs.length >= 500,
       });
       setAuditCacheInfo({ savedAt: saved.savedAt, recordCount: saved.recordCount, hitSafetyCap: saved.hitSafetyCap });
-    } catch (err) {
+    } catch (err: any) {
       console.warn("Settings: Failed to fetch audit_logs:", err);
+      toast.error(
+        isQuotaError(err)
+          ? 'Daily database read limit reached. Unable to load audit logs right now.'
+          : 'Failed to load audit logs from the cloud.'
+      );
     } finally {
       setIsLoadingAudit(false);
     }
@@ -393,6 +398,9 @@ export const Settings: React.FC = () => {
       setAuditLogs(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AuditLog)));
     }, (error) => {
       console.warn("Settings: Error listening to recent audit_logs:", error);
+      if (isQuotaError(error)) {
+        toast.error('Daily database read limit reached. Recent audit logs could not be loaded.');
+      }
     });
     return () => unsubscribeAudit();
   }, [isAdmin, auditCacheInit, isAuditGuardrailApplied]);

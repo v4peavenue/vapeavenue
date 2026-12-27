@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Calendar, Calculator, Loader2, RotateCcw, AlertTriangle, CheckCircle2, Info, RefreshCw, MapPin, HardDrive, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { formatCacheTimestamp } from '@/lib/reportCache';
+import { isReadQuotaError, isReadQuotaLimitActive, markReadQuotaHit } from '@/lib/syncQueue';
 
 export interface DateRangePreset {
   label: string;
@@ -178,6 +179,11 @@ export const DateRangeQueryGuardrail: React.FC<DateRangeQueryGuardrailProps> = (
       toast.info(`Data for ${sDate} to ${eDate} is currently displayed on your screen.`);
     }
 
+    if (isReadQuotaLimitActive()) {
+      toast.error('Daily read threshold reached — only saved browser cache can be loaded right now.');
+      return;
+    }
+
     setIsForceRefresh(forceRefresh);
     setIsCalculating(true);
     try {
@@ -185,9 +191,9 @@ export const DateRangeQueryGuardrail: React.FC<DateRangeQueryGuardrailProps> = (
       setExactReadCount(count);
       setShowModal(true);
     } catch (error: any) {
-      const msg = String(error?.message || '').toLowerCase();
-      if (error?.code === 'resource-exhausted' || msg.includes('quota')) {
-        toast.error('Firestore daily quota limit reached. Quota resets at midnight Pacific.');
+      if (isReadQuotaError(error)) {
+        markReadQuotaHit('Daily read threshold reached. Live reads are paused — saving using write-only mode.');
+        toast.error('Firestore daily read threshold reached. Live reads are paused until reset or midnight Pacific.');
         setExactReadCount(null);
         setShowModal(false);
       } else {
@@ -228,9 +234,14 @@ export const DateRangeQueryGuardrail: React.FC<DateRangeQueryGuardrailProps> = (
           ? `Refreshed ${countStr}${targetEntityLabel} for ${startDate} to ${endDate}`
           : `Loaded ${countStr}${targetEntityLabel} for ${startDate} to ${endDate}`
       );
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error executing date range query:', error);
-      toast.error('Failed to load data for selected date range');
+      if (isReadQuotaError(error)) {
+        markReadQuotaHit('Daily read threshold reached. Live reads are paused — saving using write-only mode.');
+        toast.error('Firestore daily read threshold reached. Could not load new data right now.');
+      } else {
+        toast.error('Failed to load data for selected date range');
+      }
     } finally {
       setIsForceRefresh(false);
     }

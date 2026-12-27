@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { LogIn, Sparkles, Waves, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { logAction } from '@/lib/audit';
+import { isReadQuotaLimitActive } from '@/lib/syncQueue';
 import greenVaporWave from '@/assets/images/green_vapor_wave_1786985245951.jpg';
 import greenSmokeBg from '@/assets/images/green_smoke_bg_1786985230027.jpg';
 
@@ -132,36 +133,46 @@ export const Login: React.FC = () => {
           'User signed up and logged in'
         );
       } else {
-        // Profile exists, but let's make sure any pending invites are marked as accepted
-        const userEmailLower = user.email ? user.email.toLowerCase().trim() : '';
-        const invitesRef = collection(db, 'invites');
-        const inviteSnap = await getDocs(invitesRef);
-        
-        for (const inviteDoc of inviteSnap.docs) {
-          const invData = inviteDoc.data();
-          if ((invData.email || '').toLowerCase().trim() === userEmailLower && invData.status === 'pending') {
-            try {
-              await updateDoc(doc(db, 'invites', inviteDoc.id), { 
-                status: 'accepted',
-                acceptedAt: new Date().toISOString(),
-                userId: user.uid
-              });
-            } catch (err) {
-              console.warn("Login: Could not update invite status:", err);
+        // Profile exists: optionally mark pending invites accepted without blocking login on read limits
+        if (!isReadQuotaLimitActive()) {
+          try {
+            const userEmailLower = user.email ? user.email.toLowerCase().trim() : '';
+            const invitesRef = collection(db, 'invites');
+            const inviteSnap = await getDocs(invitesRef);
+
+            for (const inviteDoc of inviteSnap.docs) {
+              const invData = inviteDoc.data();
+              if ((invData.email || '').toLowerCase().trim() === userEmailLower && invData.status === 'pending') {
+                try {
+                  await updateDoc(doc(db, 'invites', inviteDoc.id), {
+                    status: 'accepted',
+                    acceptedAt: new Date().toISOString(),
+                    userId: user.uid
+                  });
+                } catch (err) {
+                  console.warn("Login: Could not update invite status:", err);
+                }
+              }
             }
+          } catch (inviteErr) {
+            console.warn("Login: Skipping invite lookup due to read error/limit:", inviteErr);
           }
         }
 
         const profileData = userDoc.data();
-        
+
         const primaryAdminEmails = ['vanhuxley24@gmail.com', 'v4peavenue@gmail.com', 'dutchlordsilvertongue24@gmail.com'];
         if (user.email && primaryAdminEmails.includes(user.email.toLowerCase()) && profileData.role !== 'admin') {
-          await updateDoc(userDocRef, { role: 'admin' });
-          profileData.role = 'admin';
+          try {
+            await updateDoc(userDocRef, { role: 'admin' });
+            profileData.role = 'admin';
+          } catch (roleErr) {
+            console.warn("Login: Could not auto-promote primary admin:", roleErr);
+          }
         }
 
         await logAction(
-          { id: user.uid, email: user.email!, name: user.displayName || '', role: profileData.role },
+          { id: user.uid, email: user.email!, name: user.displayName || profileData.name || '', role: profileData.role },
           'LOGIN',
           'User logged in'
         );

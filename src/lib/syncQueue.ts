@@ -32,7 +32,8 @@ export type SyncQueueTxType =
   | 'stock_transfer'
   | 'attendance_in'
   | 'attendance_out'
-  | 'attendance_request';
+  | 'attendance_request'
+  | 'audit_log';
 
 export type SyncOperationStep =
   | {
@@ -367,6 +368,8 @@ export function formatTxTypeLabel(txType: SyncQueueTxType): string {
       return 'Clock Out';
     case 'attendance_request':
       return 'Attendance Request';
+    case 'audit_log':
+      return 'Audit Log';
     default:
       return 'Transaction';
   }
