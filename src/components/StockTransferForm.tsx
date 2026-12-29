@@ -33,23 +33,20 @@ import {
 } from '@/components/ui/select';
 import { Product, Location, StockTransferItem } from '@/types';
 import { db } from '@/lib/firebase';
-import { doc, updateDoc, collection, addDoc, Timestamp, arrayUnion, increment, writeBatch } from 'firebase/firestore';
+import { Timestamp } from 'firebase/firestore';
 import { useAuth } from '@/contexts/AuthContext';
-import { logAction } from '@/lib/audit';
+import { buildAuditLogStep } from '@/lib/audit';
 import { toast } from 'sonner';
-import { OperationType, handleFirestoreError } from '@/lib/firestore-utils';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { SearchableProductSelect } from './SearchableProductSelect';
 import { useFormDraft } from '@/hooks/useFormDraft';
 import { DraftStatusBanner } from '@/components/DraftStatusBanner';
 import {
-  enqueueTransaction,
+  executeUniformWrite,
   fsArrayUnion,
   fsIncrement,
   generateFirestoreDocId,
-  isQuotaError,
-  isQuotaOrNetworkError,
   SyncOperationStep,
 } from '@/lib/syncQueue';
 
@@ -210,8 +207,15 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
     toast.success(`Added ${itemsToAdd.length} low-stock item(s) to transfer queue`);
   };
 
+  const onInvalid = () => {
+    toast.error('Please check all transfer items and enter a valid quantity (at least 1 unit per product).');
+  };
+
   const onSubmit = async (data: TransferFormData) => {
-    if (!profile || !user) return;
+    if (!profile || !user) {
+      toast.error('Your session is still loading. Please try again.');
+      return;
+    }
 
     if (!data.fromLocationId || !data.toLocationId) {
       toast.error('Please specify both source and destination branches');
@@ -223,7 +227,7 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
       return;
     }
 
-    if (data.items.length === 0 || data.items.some(i => !i.productId)) {
+    if (!data.items || data.items.length === 0 || data.items.some(i => !i.productId)) {
       toast.error('Please select valid products for all transfer items');
       return;
     }
@@ -240,15 +244,20 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
     for (const item of data.items) {
       const prod = products.find(p => p.id === item.productId);
       const sourceStock = Number(prod?.stocks?.[data.fromLocationId] || 0);
-      const qty = Number(item.quantity) || 0;
+      const qty = Number(item.quantity);
 
-      if (qty <= 0) {
-        toast.error(`Transfer quantity for "${prod?.name || 'Item'}" must be at least 1 unit.`);
+      if (!prod) {
+        toast.error('One of the selected products could not be found. Please re-select it.');
+        return;
+      }
+
+      if (!Number.isFinite(qty) || qty <= 0) {
+        toast.error(`Transfer quantity for "${prod.name}" must be at least 1 unit.`);
         return;
       }
 
       if (sourceStock < qty) {
-        toast.error(`Insufficient stock for "${prod?.name || 'Item'}" at ${fromLocation?.name || 'source'}. Available: ${sourceStock}, Requested: ${qty}`);
+        toast.error(`Insufficient stock for "${prod.name}" at ${fromLocation?.name || 'source'}. Available: ${sourceStock}, Requested: ${qty}`);
         return;
       }
     }
@@ -256,7 +265,6 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
     const toastId = toast.loading('Executing multi-item stock transfer...');
 
     try {
-      // 1. Prepare items payload
       const transferItems: StockTransferItem[] = data.items.map(item => {
         const prod = products.find(p => p.id === item.productId)!;
         const sourceStock = Number(prod.stocks?.[data.fromLocationId] || 0);
@@ -271,96 +279,74 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
         };
       });
 
-      // 2. Atomically update all products and record stock transfer
+      const computedTotalUnits = transferItems.reduce((sum, i) => sum + i.quantity, 0);
+      const transferNumber = data.transferNumber || `TR-${Date.now().toString().slice(-6)}`;
+      const transferId = generateFirestoreDocId('audit_logs');
       const nowTs = Timestamp.now();
-      const transferId = generateFirestoreDocId('stockTransfers');
-      const batch = writeBatch(db);
-      const steps: SyncOperationStep[] = [];
+      const reasonText = (data.reason || '').trim() || 'Branch stock replenishment';
+      const itemBreakdown = transferItems
+        .map(i => `${i.productName}${i.productSku ? ` (${i.productSku})` : ''} x${i.quantity} [${i.sourceStock}→${i.destStock}]`)
+        .join(', ');
 
-      for (const item of data.items) {
-        const productRef = doc(db, 'products', item.productId);
-        const qty = Number(item.quantity);
-        batch.update(productRef, {
-          [`stocks.${data.fromLocationId}`]: increment(-qty),
-          [`stocks.${data.toLocationId}`]: increment(qty),
-          locationIds: arrayUnion(data.toLocationId),
-          updatedAt: nowTs
-        });
-        steps.push({
-          kind: 'update',
-          collection: 'products',
-          docId: item.productId,
-          data: {
-            [`stocks.${data.fromLocationId}`]: fsIncrement(-qty),
-            [`stocks.${data.toLocationId}`]: fsIncrement(qty),
-            locationIds: fsArrayUnion(data.toLocationId),
-            updatedAt: nowTs
-          }
-        });
-      }
+      const { step: auditStep } = buildAuditLogStep(
+        profile,
+        'STOCK_TRANSFER',
+        `Transferred ${computedTotalUnits} units (${transferItems.length} product(s)) from ${fromLocation?.name || 'Unknown'} to ${toLocation?.name || 'Unknown'} [${transferNumber}] • Reason: ${reasonText} • Items: ${itemBreakdown}`,
+        transferId,
+        'stockTransfer'
+      );
 
-      const transferRecord = {
-        transferNumber: data.transferNumber || `TR-${Date.now().toString().slice(-6)}`,
-        fromLocationId: data.fromLocationId,
-        fromLocationName: fromLocation?.name || 'Unknown',
-        toLocationId: data.toLocationId,
-        toLocationName: toLocation?.name || 'Unknown',
-        items: transferItems,
-        totalUnits,
-        reason: data.reason || 'Branch stock replenishment',
-        transferredBy: user.uid,
-        transferredByName: profile.name || user.email || 'Unknown',
-        timestamp: nowTs
-      };
-
-      batch.set(doc(db, 'stockTransfers', transferId), transferRecord);
-      steps.push({ kind: 'set', collection: 'stockTransfers', docId: transferId, data: transferRecord });
-
-      let queuedOffline = false;
-      try {
-        await batch.commit();
-      } catch (commitErr: any) {
-        if (!isQuotaOrNetworkError(commitErr)) throw commitErr;
-        await enqueueTransaction({
+      const { outcome } = await executeUniformWrite({
+        buildZeroReadSteps: (): SyncOperationStep[] => [
+          ...transferItems.map((item): SyncOperationStep => ({
+            kind: 'update',
+            collection: 'products',
+            docId: item.productId,
+            data: {
+              [`stocks.${data.fromLocationId}`]: fsIncrement(-item.quantity),
+              [`stocks.${data.toLocationId}`]: fsIncrement(item.quantity),
+              locationIds: fsArrayUnion(data.toLocationId),
+              updatedAt: nowTs,
+            },
+          })),
+          auditStep,
+        ],
+        queueMeta: {
           id: `stock_transfer_${transferId}`,
           txType: 'stock_transfer',
-          mode: 'batch',
-          title: `Stock Transfer #${transferRecord.transferNumber}`,
-          summary: `${fromLocation?.name || 'Source'} → ${toLocation?.name || 'Dest'} (${totalUnits} units, ${transferItems.length} item(s))`,
+          title: `Stock Transfer #${transferNumber}`,
+          summary: `${fromLocation?.name || 'Source'} → ${toLocation?.name || 'Dest'} (${computedTotalUnits} units, ${transferItems.length} item(s))`,
           locationId: data.fromLocationId,
           locationName: fromLocation?.name || null,
           createdBy: user.uid,
           createdByName: profile.name || user.email || 'Staff',
-          steps,
-          lastError: isQuotaError(commitErr)
-            ? 'Database daily limit reached. Will auto-sync when refreshed.'
-            : 'Saved while offline. Will auto-sync when reconnected.',
-        });
-        queuedOffline = true;
-      }
-
-      if (!queuedOffline) {
-        await logAction(
-          profile, 
-          'STOCK_TRANSFER', 
-          `Transferred ${totalUnits} units (${transferItems.length} products) from ${fromLocation?.name} to ${toLocation?.name} [${transferRecord.transferNumber}]`,
-          transferId,
-          'stockTransfer'
-        );
-      }
+        },
+      });
 
       toast.dismiss(toastId);
-      if (queuedOffline) {
-        toast.warning('Stock transfer saved locally — will auto-sync when database refreshes.');
+      if (outcome === 'queued') {
+        toast.warning('Stock transfer saved locally — upload manually from Sync Queue when ready.');
       } else {
-        toast.success(`Successfully transferred ${totalUnits} unit(s) across ${transferItems.length} product(s)!`);
+        toast.success(`Successfully transferred ${computedTotalUnits} unit(s) across ${transferItems.length} product(s)!`);
       }
       clearDraft();
-      reset();
+      reset({
+        transferNumber: `TR-${Date.now().toString().slice(-6)}`,
+        fromLocationId: locations[0]?.id || '',
+        toLocationId: locations[1]?.id || '',
+        reason: '',
+        items: [{ productId: '', quantity: 1 }],
+      });
       onClose();
-    } catch (error) {
+    } catch (error: any) {
       toast.dismiss(toastId);
-      handleFirestoreError(error, OperationType.UPDATE, 'products');
+      console.error('Stock transfer failed:', error);
+      const code = String(error?.code || '').toLowerCase();
+      if (code === 'permission-denied') {
+        toast.error('Stock transfer was denied by database permissions. Please contact an administrator.');
+      } else {
+        toast.error(`Stock transfer failed: ${error?.message || 'Unexpected error. Please try again.'}`);
+      }
     }
   };
 
@@ -392,7 +378,7 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
         </DialogHeader>
 
         {/* Scrollable Form Body */}
-        <form onSubmit={handleSubmit(onSubmit)} className="flex-1 flex flex-col overflow-hidden pt-4">
+        <form onSubmit={handleSubmit(onSubmit, onInvalid)} noValidate className="flex-1 flex flex-col overflow-hidden pt-4">
           {/* Draft Status Banner */}
           {hasDraft && (
             <div className="mb-3">
@@ -418,7 +404,7 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
                 </Label>
                 <Select 
                   value={watchFromLocationId} 
-                  onValueChange={(val) => setValue('fromLocationId', val)}
+                  onValueChange={(val) => val && setValue('fromLocationId', val)}
                 >
                   <SelectTrigger className="bg-white rounded-xl border-slate-200 shadow-2xs font-medium">
                     <SelectValue placeholder="Select origin branch">
@@ -455,7 +441,7 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
                 </Label>
                 <Select 
                   value={watchToLocationId} 
-                  onValueChange={(val) => setValue('toLocationId', val)}
+                  onValueChange={(val) => val && setValue('toLocationId', val)}
                 >
                   <SelectTrigger className="bg-white rounded-xl border-slate-200 shadow-2xs font-medium">
                     <SelectValue placeholder="Select destination branch">
@@ -614,7 +600,6 @@ export const StockTransferForm: React.FC<StockTransferFormProps> = ({
                         <Input 
                           type="number" 
                           min={1}
-                          max={sourceStock > 0 ? sourceStock : undefined}
                           className={`h-9 bg-slate-50/50 rounded-xl text-xs sm:text-sm font-bold text-center ${
                             isExceeding ? 'border-rose-400 bg-rose-50/50 text-rose-700' : 'border-slate-200'
                           }`}

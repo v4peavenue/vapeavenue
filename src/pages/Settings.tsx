@@ -326,46 +326,53 @@ export const Settings: React.FC = () => {
   useEffect(() => {
     if (!profile) return;
 
-    const unsubscribeLocs = onSnapshot(collection(db, 'locations'), (snapshot) => {
-      setLocations(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Location)));
-    }, (error) => {
-      console.warn("Settings: Error listening to locations:", error);
-    });
-
-    const unsubscribePromos = onSnapshot(collection(db, 'promos'), (snapshot) => {
-      setPromos(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as PromoCode)));
-    }, (error) => {
-      console.warn("Settings: Error listening to promos:", error);
-    });
-
-    const unsubscribePayments = onSnapshot(collection(db, 'paymentOptions'), (snapshot) => {
-      setPaymentOptions(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as PaymentOption)));
-    }, (error) => {
-      console.warn("Settings: Error listening to paymentOptions:", error);
-    });
-
-    const unsubscribeAccounts = onSnapshot(collection(db, 'accounts'), (snapshot) => {
-      setAccounts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
-    }, (error) => {
-      console.warn("Settings: Error listening to accounts:", error);
-    });
-
-    const unsubscribeProducts = onSnapshot(collection(db, 'products'), (snapshot) => {
-      setProducts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Product)));
-    }, (error) => {
-      console.warn("Settings: Error listening to products:", error);
-    });
-
-    const unsubscribeSales = onSnapshot(query(collection(db, 'sales'), orderBy('timestamp', 'desc'), limit(100)), (snapshot) => {
-      setSales(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale)));
-    }, (error) => {
-      console.warn("Settings: Error listening to sales:", error);
-    });
-
+    let unsubscribeLocs: () => void = () => {};
+    let unsubscribePromos: () => void = () => {};
+    let unsubscribePayments: () => void = () => {};
+    let unsubscribeAccounts: () => void = () => {};
+    let unsubscribeProducts: () => void = () => {};
+    let unsubscribeSales: () => void = () => {};
     let unsubscribeUsers: () => void = () => {};
     let unsubscribeInvites: () => void = () => {};
 
+    if (isAdmin) {
+      unsubscribePromos = onSnapshot(collection(db, 'promos'), (snapshot) => {
+        setPromos(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as PromoCode)));
+      }, (error) => {
+        console.warn("Settings: Error listening to promos:", error);
+      });
+
+      unsubscribePayments = onSnapshot(collection(db, 'paymentOptions'), (snapshot) => {
+        setPaymentOptions(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as PaymentOption)));
+      }, (error) => {
+        console.warn("Settings: Error listening to paymentOptions:", error);
+      });
+
+      unsubscribeAccounts = onSnapshot(collection(db, 'accounts'), (snapshot) => {
+        setAccounts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      }, (error) => {
+        console.warn("Settings: Error listening to accounts:", error);
+      });
+
+      unsubscribeProducts = onSnapshot(collection(db, 'products'), (snapshot) => {
+        setProducts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Product)));
+      }, (error) => {
+        console.warn("Settings: Error listening to products:", error);
+      });
+
+      unsubscribeSales = onSnapshot(query(collection(db, 'sales'), orderBy('timestamp', 'desc'), limit(100)), (snapshot) => {
+        setSales(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Sale)));
+      }, (error) => {
+        console.warn("Settings: Error listening to sales:", error);
+      });
+    }
+
     if (isAdmin || isManager) {
+      unsubscribeLocs = onSnapshot(collection(db, 'locations'), (snapshot) => {
+        setLocations(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Location)));
+      }, (error) => {
+        console.warn("Settings: Error listening to locations:", error);
+      });
       unsubscribeUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
         setUsers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as UserProfile)));
       }, (error) => {

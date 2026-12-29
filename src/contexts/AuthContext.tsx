@@ -5,6 +5,7 @@ import { auth, db } from '../lib/firebase';
 import { UserProfile } from '../types';
 import { toast } from 'sonner';
 import { OperationType, handleFirestoreError } from '@/lib/firestore-utils';
+import { isPrimaryAdminEmail } from '@/lib/constants';
 
 interface AuthContextType {
   user: any;
@@ -98,11 +99,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  const primaryAdmins = ['vanhuxley24@gmail.com', 'v4peavenue@gmail.com'];
   const userEmail = user?.email?.toLowerCase() || '';
   const roleLower = (profile?.role || '').toLowerCase().trim();
-  const isAdmin = roleLower === 'admin' || primaryAdmins.includes(userEmail);
-  const isManager = roleLower === 'admin' || roleLower === 'manager' || primaryAdmins.includes(userEmail);
+  const isDefaultAdmin = isPrimaryAdminEmail(userEmail);
+  const isAdmin = roleLower === 'admin' || isDefaultAdmin;
+  const isManager = roleLower === 'admin' || roleLower === 'manager' || isDefaultAdmin;
 
   return (
     <AuthContext.Provider value={{ user, profile, loading, isAdmin, isManager, updateProfile }}>

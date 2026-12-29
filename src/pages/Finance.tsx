@@ -27,6 +27,7 @@ import {
 } from '@/lib/syncQueue';
 import { FinancialAccount, AuditLog, Transaction } from '@/types';
 import { toSafeDate } from '@/lib/firestore-utils';
+import { isPrimaryAdminEmail } from '@/lib/constants';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { 
   Wallet, 
@@ -165,12 +166,12 @@ export const Finance: React.FC = () => {
   useEffect(() => {
     if (!profile) return;
 
-    const primaryAdmins = ['vanhuxley24@gmail.com', 'v4peavenue@gmail.com'];
     const userEmail = user?.email?.toLowerCase() || '';
+    const isDefaultAdmin = isPrimaryAdminEmail(userEmail);
 
-    const isStaffUser = ['admin', 'manager', 'staff'].includes(profile.role) || primaryAdmins.includes(userEmail);
+    const isStaffUser = ['admin', 'manager', 'staff'].includes(profile.role) || isDefaultAdmin;
                         
-    const isManagerUser = ['admin', 'manager'].includes(profile.role) || primaryAdmins.includes(userEmail) || isAdmin || isManager;
+    const isManagerUser = ['admin', 'manager'].includes(profile.role) || isDefaultAdmin || isAdmin || isManager;
 
     let unsubAccounts = () => {};
     let unsubTrans = () => {};

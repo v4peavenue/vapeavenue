@@ -347,10 +347,14 @@ export const Dashboard: React.FC = () => {
 
     const unsubscribePayments = onSnapshot(collection(db, 'paymentOptions'), (snapshot) => {
       setPaymentOptions(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (error) => {
+      console.warn("Dashboard: Error listening to paymentOptions:", error);
     });
 
     const unsubscribeAccounts = onSnapshot(collection(db, 'accounts'), (snapshot) => {
       setAccounts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (error) => {
+      console.warn("Dashboard: Error listening to accounts:", error);
     });
 
     const unsubscribeUsers = onSnapshot(collection(db, 'users'), (snapshot) => {

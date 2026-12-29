@@ -86,26 +86,15 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     if (!canViewSales) return;
 
     const q = query(collection(db, 'sales'), where('status', 'in', ['pending', 'pending_total_approval', 'pending_promo_approval']));
-    const qPromo = query(collection(db, 'sales'), where('status', '==', 'pending_promo_approval'));
-    
+
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      let count = snapshot.docs.length;
-      if (selectedLocationId !== 'all') {
-        count = snapshot.docs.filter(doc => doc.data().locationId === selectedLocationId).length;
-      }
-      setPendingCount(count);
+      const relevantDocs = selectedLocationId !== 'all'
+        ? snapshot.docs.filter(doc => doc.data().locationId === selectedLocationId)
+        : snapshot.docs;
+      setPendingCount(relevantDocs.length);
+      setPendingPromoCount(relevantDocs.filter(doc => doc.data().status === 'pending_promo_approval').length);
     }, (err) => {
       console.warn("Failed to listen to pending sales for badge:", err);
-    });
-
-    const unsubscribePromo = onSnapshot(qPromo, (snapshot) => {
-      let count = snapshot.docs.length;
-      if (selectedLocationId !== 'all') {
-        count = snapshot.docs.filter(doc => doc.data().locationId === selectedLocationId).length;
-      }
-      setPendingPromoCount(count);
-    }, (err) => {
-      console.warn("Failed to listen to pending promo approvals for badge:", err);
     });
 
     // Listen to pending attendance requests for admins/managers
@@ -123,7 +112,6 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
     return () => {
       unsubscribe();
-      unsubscribePromo();
       unsubscribeRequests();
     };
   }, [profile, isAdmin, isManager, selectedLocationId]);

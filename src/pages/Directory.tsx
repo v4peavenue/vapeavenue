@@ -31,7 +31,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { toast } from 'sonner';
-import { OperationType, handleFirestoreError } from '@/lib/firestore-utils';
+import { OperationType, handleFirestoreError, toSafeDate } from '@/lib/firestore-utils';
 import { useAuth } from '@/contexts/AuthContext';
 import { logAction } from '@/lib/audit';
 import { 
@@ -1819,7 +1819,7 @@ export const Directory: React.FC = () => {
                                 <span className="font-medium text-slate-700">Permanent</span>
                               ) : (
                                 <span>
-                                  {p.startDate ? p.startDate.toDate().toLocaleDateString() : 'N/A'} - {p.endDate ? p.endDate.toDate().toLocaleDateString() : 'N/A'}
+                                  {p.startDate ? toSafeDate(p.startDate).toLocaleDateString() : 'N/A'} - {p.endDate ? toSafeDate(p.endDate).toLocaleDateString() : 'N/A'}
                                 </span>
                               )}
                             </TableCell>

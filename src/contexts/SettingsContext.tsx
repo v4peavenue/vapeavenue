@@ -75,12 +75,12 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       setLoading(false);
     }, (error) => {
-      // Avoid throwing error if it's just a permission issue while logging out
+      // Avoid throwing synchronously inside onSnapshot callbacks (bypasses React ErrorBoundary)
       if (error.code === 'permission-denied') {
         setLoading(false);
         return;
       }
-      handleFirestoreError(error, OperationType.GET, 'settings/global');
+      console.warn('SettingsContext: Error listening to settings/global:', error);
       setLoading(false);
     });
 

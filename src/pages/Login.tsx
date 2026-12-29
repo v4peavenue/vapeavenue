@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { signInWithPopup, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDoc, setDoc, collection, query, where, getDocs, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, collection, query, where, getDocs, updateDoc, limit } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
 import { Button } from '@/components/ui/button';
 import { LogIn, Sparkles, Waves, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { logAction } from '@/lib/audit';
-import { isReadQuotaLimitActive } from '@/lib/syncQueue';
+import { isPrimaryAdminEmail } from '@/lib/constants';
+import { isReadQuotaError, isReadQuotaLimitActive, markReadQuotaHit } from '@/lib/syncQueue';
 import greenVaporWave from '@/assets/images/green_vapor_wave_1786985245951.jpg';
 import greenSmokeBg from '@/assets/images/green_smoke_bg_1786985230027.jpg';
 
@@ -32,52 +33,77 @@ export const Login: React.FC = () => {
       console.log("Login: User profile exists:", userDoc.exists());
 
       if (!userDoc.exists()) {
-        const primaryAdminEmails = ['vanhuxley24@gmail.com', 'v4peavenue@gmail.com', 'dutchlordsilvertongue24@gmail.com'];
-        const userEmailLower = user.email ? user.email.toLowerCase().trim() : '';
-        const isPrimaryAdmin = userEmailLower ? primaryAdminEmails.includes(userEmailLower) : false;
+        const rawEmail = user.email ? user.email.trim() : '';
+        const userEmailLower = rawEmail.toLowerCase();
+        const isPrimaryAdmin = isPrimaryAdminEmail(userEmailLower);
         let role = isPrimaryAdmin ? 'admin' : null;
         let locationId: string | undefined = undefined;
+        let foundAnyInviteForEmail = false;
 
-        if (!isPrimaryAdmin) {
-          // Check for pending or pre-approved invites (case-insensitive check)
-          const invitesRef = collection(db, 'invites');
-          const allInvitesSnap = await getDocs(invitesRef);
-          const matchingInviteDoc = allInvitesSnap.docs.find(d => {
-            const data = d.data();
-            const inviteEmail = (data.email || '').toLowerCase().trim();
-            return inviteEmail === userEmailLower && (data.status === 'pending' || data.status === 'accepted');
-          });
+        if (!isPrimaryAdmin && !isReadQuotaLimitActive()) {
+          // Check for pending/pre-approved/existing invites using targeted email queries
+          try {
+            const invitesRef = collection(db, 'invites');
+            const candidateEmails = Array.from(new Set([rawEmail, userEmailLower].filter(Boolean)));
+            const matchedDocs: any[] = [];
 
-          if (matchingInviteDoc) {
-            const inviteData = matchingInviteDoc.data();
-            role = inviteData.role || 'staff';
-            locationId = inviteData.locationId;
-            // Mark invite as accepted
-            try {
-              await updateDoc(doc(db, 'invites', matchingInviteDoc.id), { 
-                status: 'accepted',
-                acceptedAt: new Date().toISOString(),
-                userId: user.uid
+            for (const candidateEmail of candidateEmails) {
+              const qInv = query(invitesRef, where('email', '==', candidateEmail), limit(5));
+              const snap = await getDocs(qInv);
+              snap.docs.forEach(d => {
+                if (!matchedDocs.some(existing => existing.id === d.id)) {
+                  matchedDocs.push(d);
+                }
               });
-            } catch (err) {
-              console.warn("Login: Could not update invite status:", err);
             }
+
+            foundAnyInviteForEmail = matchedDocs.length > 0;
+            const matchingInviteDoc = matchedDocs.find(d => {
+              const data = d.data();
+              return data.status === 'pending' || data.status === 'accepted';
+            });
+
+            if (matchingInviteDoc) {
+              const inviteData = matchingInviteDoc.data();
+              role = inviteData.role || 'staff';
+              locationId = inviteData.locationId;
+              // Mark invite as accepted
+              try {
+                await updateDoc(doc(db, 'invites', matchingInviteDoc.id), {
+                  status: 'accepted',
+                  acceptedAt: new Date().toISOString(),
+                  userId: user.uid
+                });
+              } catch (err) {
+                console.warn("Login: Could not update invite status:", err);
+              }
+            }
+          } catch (invErr) {
+            if (isReadQuotaError(invErr)) {
+              markReadQuotaHit('Daily read threshold reached. Live reads are paused — saving using write-only mode.');
+            }
+            console.warn("Login: Could not check invites:", invErr);
           }
         }
 
         // If not invited and not primary admin, check global access control setting
         if (!role) {
           let requireInvite = true;
-          try {
-            const settingsDoc = await getDoc(doc(db, 'settings', 'global'));
-            if (settingsDoc.exists()) {
-              const sData = settingsDoc.data();
-              if (sData.requireInviteToSignUp === false) {
-                requireInvite = false;
+          if (!isReadQuotaLimitActive()) {
+            try {
+              const settingsDoc = await getDoc(doc(db, 'settings', 'global'));
+              if (settingsDoc.exists()) {
+                const sData = settingsDoc.data();
+                if (sData.requireInviteToSignUp === false) {
+                  requireInvite = false;
+                }
               }
+            } catch (e) {
+              if (isReadQuotaError(e)) {
+                markReadQuotaHit('Daily read threshold reached. Live reads are paused — saving using write-only mode.');
+              }
+              console.warn("Login: Error checking access settings:", e);
             }
-          } catch (e) {
-            console.warn("Login: Error checking access settings:", e);
           }
 
           if (!requireInvite) {
@@ -86,15 +112,8 @@ export const Login: React.FC = () => {
             toast.success("Welcome to Vape Avenue! Your account has been registered with Staff access.");
           } else {
             // Record an Access Request so the Admin can approve them with 1-click in Settings!
-            try {
-              const invitesRef = collection(db, 'invites');
-              const allInvitesSnap = await getDocs(invitesRef);
-              const alreadyRequested = allInvitesSnap.docs.some(d => {
-                const data = d.data();
-                return (data.email || '').toLowerCase().trim() === userEmailLower;
-              });
-
-              if (!alreadyRequested) {
+            if (!foundAnyInviteForEmail) {
+              try {
                 await setDoc(doc(collection(db, 'invites')), {
                   email: user.email,
                   name: user.displayName || '',
@@ -103,9 +122,9 @@ export const Login: React.FC = () => {
                   requestedAt: new Date().toISOString(),
                   createdAt: new Date().toISOString()
                 });
+              } catch (reqErr) {
+                console.warn("Login: Could not record access request:", reqErr);
               }
-            } catch (reqErr) {
-              console.warn("Login: Could not record access request:", reqErr);
             }
 
             toast.error("Access Pending: You need to be approved by an administrator before logging in. Your access request has been sent to the store admin.");
@@ -161,8 +180,7 @@ export const Login: React.FC = () => {
 
         const profileData = userDoc.data();
 
-        const primaryAdminEmails = ['vanhuxley24@gmail.com', 'v4peavenue@gmail.com', 'dutchlordsilvertongue24@gmail.com'];
-        if (user.email && primaryAdminEmails.includes(user.email.toLowerCase()) && profileData.role !== 'admin') {
+        if (isPrimaryAdminEmail(user.email) && profileData.role !== 'admin') {
           try {
             await updateDoc(userDocRef, { role: 'admin' });
             profileData.role = 'admin';

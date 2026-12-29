@@ -42,6 +42,7 @@ import { appendSaleToSalesHistoryCache } from '@/lib/reportCache';
 
 import { collection, onSnapshot, query, orderBy, addDoc, Timestamp, doc, updateDoc, increment, setDoc, writeBatch, limit, where, getDocs } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { toSafeDate } from '@/lib/firestore-utils';
 import { Product, Sale, SaleItem, Location, Customer, PromoCode, PaymentOption, PaymentSplit, LoyaltyCard } from '@/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -799,11 +800,11 @@ export const POS: React.FC = () => {
     // Check dates
     if (!promo.isPermanent) {
       const now = new Date();
-      if (promo.startDate && now < promo.startDate.toDate()) {
+      if (promo.startDate && now < toSafeDate(promo.startDate)) {
         toast.error('Promo has not started yet');
         return;
       }
-      if (promo.endDate && now > promo.endDate.toDate()) {
+      if (promo.endDate && now > toSafeDate(promo.endDate)) {
         toast.error('Promo has expired');
         return;
       }

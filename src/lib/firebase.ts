@@ -47,14 +47,14 @@ try {
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager()
     }),
-    experimentalForceLongPolling: true,
+    experimentalAutoDetectLongPolling: true,
   }, databaseId);
 } catch (err) {
   console.warn("Firestore: Persistent cache initialization failed, falling back to memory cache:", err);
   try {
     firestoreDb = initializeFirestore(app, {
       localCache: memoryLocalCache(),
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
     }, databaseId);
   } catch {
     // If already initialized or fails, retrieve default instance
